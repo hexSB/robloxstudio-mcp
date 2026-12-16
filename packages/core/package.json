@@ -1,6 +1,6 @@
 {
   "name": "@chrrxs/robloxstudio-mcp-core",
-  "version": "3.2.0",
+  "version": "3.7.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -10,7 +10,8 @@
   "types": "dist/index.d.ts",
   "dependencies": {
     "fzstd": "^0.1.1",
-    "saxes": "^6.0.0"
+    "saxes": "^6.0.0",
+    "zod": "^4.4.3"
   },
   "scripts": {
     "build": "tsc",

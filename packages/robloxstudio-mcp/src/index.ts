@@ -1,4 +1,4 @@
-import { RobloxStudioMCPServer, getAllTools } from '@chrrxs/robloxstudio-mcp-core';
+import { RobloxStudioMCPServer, startStdioRelayIfNeeded, getAllTools } from '@chrrxs/robloxstudio-mcp-core';
 import { createRequire } from 'module';
 import { installBundledPlugin, installPlugin } from './install-plugin.js';
 
@@ -18,18 +18,10 @@ if (installBundledOnly || installWithFallback) {
     console.error(err instanceof Error ? err.message : String(err));
     process.exitCode = 1;
   });
+} else if (startStdioRelayIfNeeded()) {
+  // This process relays stdio to the server it started; see startStdioRelayIfNeeded.
 } else {
-  if (process.argv.includes('--auto-install-plugin')) {
-    await installBundledPlugin({
-      sourcePath: flagValue('--plugin-path'),
-      log: (message) => console.error(`[install-plugin] ${message}`),
-      warn: (message) => console.error(message),
-    }).catch((err) => {
-      console.error(
-        `[install-plugin] Auto-install skipped: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    });
-  }
+  const autoInstallPlugin = process.argv.includes('--auto-install-plugin');
 
   const openCloudKey = flagValue('--open-cloud-key');
   const creatorId = flagValue('--creator-id');
@@ -46,6 +38,15 @@ if (installBundledOnly || installWithFallback) {
     name: 'robloxstudio-mcp',
     version: VERSION,
     tools: getAllTools(),
+    compact: process.argv.includes('--compact'),
+    deferTools: process.argv.includes('--defer-tools'),
+    installStudioPlugin: autoInstallPlugin
+      ? () => installBundledPlugin({
+        sourcePath: flagValue('--plugin-path'),
+        log: (message) => console.error(`[install-plugin] ${message}`),
+        warn: (message) => console.error(message),
+      })
+      : undefined,
   });
 
   server.run().catch((error) => {

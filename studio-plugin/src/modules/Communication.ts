@@ -20,10 +20,12 @@ import ScriptProfilerHandlers from "./handlers/ScriptProfilerHandlers";
 import MicroProfilerHandlers from "./handlers/MicroProfilerHandlers";
 import GenerateModelHandlers from "./handlers/GenerateModelHandlers";
 import EvalRuntimeHandlers from "./handlers/EvalRuntimeHandlers";
+import SimulationHandlers from "./handlers/SimulationHandlers";
 import ClientBroker from "./ClientBroker";
 import ServerUrlSettings from "./ServerUrlSettings";
 import PluginSession from "./PluginSession";
 import StudioWebSocket from "./StudioWebSocket";
+import PathGuard from "./PathGuard";
 import type {
 	RequestPayload,
 	ReadyResponse,
@@ -32,6 +34,8 @@ import type {
 	StudioStatusEvent,
 	TransportUpdate,
 } from "../types";
+
+TestHandlers.setClientProxyDescriber(ClientBroker.describeClientProxies);
 
 let assignedRole: string | undefined;
 let lastReadyPlaceKey: string | undefined;
@@ -92,6 +96,8 @@ const routeMap: Record<string, Handler> = {
 	"/api/breakpoints": BreakpointHandlers.breakpoints,
 	"/api/capture-script-profiler": ScriptProfilerHandlers.captureScriptProfiler,
 	"/api/capture-micro-profiler": MicroProfilerHandlers.captureMicroProfiler,
+	"/api/micro-profiler-read": MicroProfilerHandlers.readTransfer,
+	"/api/micro-profiler-release": MicroProfilerHandlers.releaseTransfer,
 	"/api/generate-model": GenerateModelHandlers.generateModel,
 
 	"/api/export-rbxm": SerializationHandlers.exportRbxm,
@@ -99,15 +105,20 @@ const routeMap: Record<string, Handler> = {
 
 	"/api/get-memory-breakdown": MemoryHandlers.getMemoryBreakdown,
 	"/api/get-scene-analysis": SceneAnalysisHandlers.getSceneAnalysis,
+
+	"/api/get-network-simulation-state": SimulationHandlers.getNetworkSimulationState,
+	"/api/get-device-simulator-state": SimulationHandlers.getDeviceSimulatorState,
 };
+
+const pathGuard = PathGuard.createPathGuard((path) => Utils.resolveInstancePath(path).ambiguity);
 
 function processRequest(request: RequestPayload, context: StudioRequestContext): unknown {
 	const endpoint = request.endpoint;
-	const data = request.data ?? {};
+	const data = (request.data ?? {}) as Record<string, unknown>;
 
 	const handler = routeMap[endpoint];
 	if (handler) {
-		return handler(data as Record<string, unknown>, context);
+		return pathGuard.run(endpoint, data, () => handler(data, context));
 	} else {
 		return { error: `Unknown endpoint: ${endpoint}` };
 	}

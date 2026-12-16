@@ -96,6 +96,47 @@ export interface TopologySnapshot {
   multiplayerGroups: MultiplayerGroup[];
 }
 
+/** A Studio /ready refused because its plugin version differs from this server's. */
+export interface PluginVersionRejection {
+  peerId: string;
+  instanceId: string;
+  role: string;
+  placeId: number;
+  placeName: string;
+  dataModelName: string;
+  pluginVersion: string;
+  pluginVariant: string;
+  serverVersion: string;
+  /** Local port of the server that refused it, so callers know which process to restart. */
+  port?: number;
+  rejectedAt: number;
+  hint: string;
+}
+
+export type PluginVersionRejectionInput = Omit<PluginVersionRejection, 'rejectedAt' | 'hint'>;
+
+const MAX_VERSION_REJECTIONS = 32;
+export const VERSION_REJECTION_TTL_MS = 10 * 60_000;
+
+export function describeVersionRejection(rejection: PluginVersionRejectionInput): string {
+  const owner = rejection.port !== undefined ? `the MCP server that owns port ${rejection.port}` : 'the MCP server';
+  return `Studio plugin v${rejection.pluginVersion} ≠ server v${rejection.serverVersion}; ` +
+    `restart ${owner} or reinstall the matching plugin.`;
+}
+
+export function parsePluginVersionRejections(value: unknown): PluginVersionRejection[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((entry: unknown): entry is PluginVersionRejection =>
+    !!entry && typeof entry === 'object'
+    && 'peerId' in entry && typeof entry.peerId === 'string'
+    && 'instanceId' in entry && typeof entry.instanceId === 'string'
+    && 'role' in entry && typeof entry.role === 'string'
+    && 'pluginVersion' in entry && typeof entry.pluginVersion === 'string'
+    && 'serverVersion' in entry && typeof entry.serverVersion === 'string'
+    && 'rejectedAt' in entry && typeof entry.rejectedAt === 'number'
+    && 'hint' in entry && typeof entry.hint === 'string');
+}
+
 export interface RegisterPeerInput {
   peerId: string;
   transportPeerId: string;
@@ -215,6 +256,18 @@ export class RequestFailure extends Error {
   }
 }
 
+/** A Studio handler's structured refusal, e.g. `{ success: false, error: 'service_unavailable' }`. */
+export class StudioOperationError extends Error {
+  constructor(
+    message: string,
+    readonly code: string,
+    readonly details: Record<string, unknown> = {},
+  ) {
+    super(message);
+    this.name = 'StudioOperationError';
+  }
+}
+
 export function parseObservations(value: object): RequestObservations {
   const result: RequestObservations = {};
   if ('executionOutcome' in value) {
@@ -261,6 +314,69 @@ export function parseFailureDetails(
   };
 }
 
+export const MAX_OPERATION_ID_LENGTH = 128;
+/** Finished operation records stay queryable this long after their last lifecycle transition. */
+const OPERATION_RETENTION_MS = 5 * 60_000;
+/** Upper bound for one wait on a retained operation's settlement. */
+export const MAX_OPERATION_WAIT_MS = 300_000;
+
+/** Shared by every boundary that accepts a caller-supplied operation ID. */
+export function isValidOperationId(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0 && value.length <= MAX_OPERATION_ID_LENGTH;
+}
+
+/**
+ * Proxy-protocol features this server honours as a primary, advertised in
+ * /topology. An older primary silently ignores the fields behind them, so a
+ * proxy must not use one its primary does not list.
+ *   submit: /proxy answers `submit: true` at admission instead of on completion.
+ *   identity: /proxy fingerprints operations by `identity` instead of payload.
+ *   status_wait: /request-status honours `waitMs`.
+ *   script_preconditions: Studio plugins must match their primary's version, so
+ *     this primary's plugins enforce expectedRevision(s) on script writes. An
+ *     older plugin ignores those fields and writes unchecked.
+ *   simulation_reads: this primary's plugins serve the fixed network and device
+ *     simulator reads (/api/get-network-simulation-state,
+ *     /api/get-device-simulator-state). Older plugins only offer them as
+ *     generated Luau, which an Inspector primary's /proxy forbids.
+ *   atomic_properties: this primary's plugins honour `atomic` and `dryRun` on
+ *     /api/set-properties. An older plugin ignores both and writes each
+ *     property separately, even for a preview.
+ *   micro_profiler_transfer: this primary's plugins record MicroProfiler
+ *     captures and stage them for /api/micro-profiler-read. An older plugin
+ *     analyzes in Studio and stages nothing this server can read.
+ */
+export const PRIMARY_PROXY_FEATURES = ['submit', 'identity', 'status_wait', 'script_preconditions', 'simulation_reads', 'atomic_properties', 'micro_profiler_transfer'] as const;
+export type PrimaryProxyFeature = typeof PRIMARY_PROXY_FEATURES[number];
+
+const REVISION_CHECKED_SCRIPT_ENDPOINTS = new Set([
+  '/api/set-script-source',
+  '/api/insert-script-lines',
+  '/api/delete-script-lines',
+]);
+
+/**
+ * True for a script write that carries a revision precondition, which only
+ * a script_preconditions primary's plugin enforces. Requests without one, and
+ * find-and-replace previews, behave as they did on older plugins.
+ */
+export function requiresScriptPreconditions(endpoint: string, data: unknown): boolean {
+  if (!data || typeof data !== 'object') return false;
+  if (endpoint === '/api/find-and-replace-in-scripts') {
+    return 'expectedRevisions' in data && !('dryRun' in data && data.dryRun === true);
+  }
+  return REVISION_CHECKED_SCRIPT_ENDPOINTS.has(endpoint) && 'expectedRevision' in data;
+}
+
+/**
+ * True for a set_properties request that asks for atomic mode or a preview,
+ * which only an atomic_properties primary's plugin honours.
+ */
+export function requiresAtomicProperties(endpoint: string, data: unknown): boolean {
+  if (endpoint !== '/api/set-properties' || !data || typeof data !== 'object') return false;
+  return ('atomic' in data && data.atomic === true) || ('dryRun' in data && data.dryRun === true);
+}
+
 interface OperationRecord {
   status: RequestStatus;
   fingerprint: string;
@@ -286,6 +402,18 @@ interface PendingRequest {
   requestBytes: number;
   abortSignal?: AbortSignal;
   abortListener?: () => void;
+}
+
+type RequestAdmission =
+  | { kind: 'rejected'; failure: RequestFailure }
+  | { kind: 'pending'; requestId: string; request: PendingRequest }
+  | { kind: 'retained'; requestId: string; status: RequestStatus };
+
+/** An operation found by BridgeService.joinOperation. */
+export interface JoinedOperation {
+  status: RequestStatus;
+  /** Waits on the operation, or replays its retained outcome, as an identical retry would. */
+  response(): Promise<unknown>;
 }
 
 interface PendingCancellation extends StudioRequestCancellation {
@@ -362,7 +490,6 @@ export function toPublicPeer(peer: StudioPeer): PublicStudioPeer {
 }
 
 const STALE_PEER_MS = 30_000;
-const OPERATION_RETENTION_MS = 5 * 60_000;
 const MAX_OPERATION_RECORDS = 32768;
 const MAX_RETAINED_RESULTS = 1024;
 const MAX_RETAINED_RESULT_BYTES = 64 * 1024 * 1024;
@@ -381,7 +508,7 @@ function roleOrder(role: string): number {
   const client = /^client-(\d+)$/.exec(role);
   return client ? 2 + Number(client[1]) : Number.MAX_SAFE_INTEGER;
 }
-function isRuntimeRole(role: string): boolean {
+export function isRuntimeRole(role: string): boolean {
   return role === 'server' || /^client-\d+$/.test(role);
 }
 
@@ -418,6 +545,9 @@ export class BridgeService implements StudioTransportQueue {
   private retainedResultBytes = 0;
   private pendingRequestBytes = 0;
   private readonly pendingCancellations = new Map<string, PendingCancellation>();
+  // Status waits wake on every lifecycle transition and re-check; they never
+  // own or cancel the operation.
+  private readonly lifecycleWaiters = new Map<string, Set<() => void>>();
   private readonly peersById = new Map<string, StudioPeer>();
   private readonly multiplayerGroupsById = new Map<string, MultiplayerGroup>();
   private readonly peerRegisteredListeners = new Set<PeerRegisteredListener>();
@@ -425,6 +555,8 @@ export class BridgeService implements StudioTransportQueue {
   private readonly peerClosedListeners = new Set<PeerClosedListener>();
   private readonly deliveryOwnersByTransportPeer = new Map<string, Set<string>>();
   private readonly requestTimeout = 30_000;
+  // Keyed by instance and peer so a retrying plugin keeps one, refreshed entry.
+  private readonly versionRejections = new Map<string, PluginVersionRejection>();
 
   onPeerRegistered(listener: PeerRegisteredListener): () => void {
     this.peerRegisteredListeners.add(listener);
@@ -727,6 +859,7 @@ export class BridgeService implements StudioTransportQueue {
       connectedAt: prior?.connectedAt ?? now,
     };
     this.peersById.set(input.peerId, registered);
+    this.clearVersionRejections(input.instanceId);
     if (multiplayerGroupId) this.attachInstanceToGroup(input.instanceId, multiplayerGroupId);
 
     this.notifyPeerRegistered(toPublicPeer(registered));
@@ -895,6 +1028,33 @@ export class BridgeService implements StudioTransportQueue {
     return this.getMultiplayerGroups().map(copyGroup);
   }
 
+  recordVersionRejection(input: PluginVersionRejectionInput, now = Date.now()): PluginVersionRejection {
+    const key = `${input.instanceId}\0${input.peerId}`;
+    const rejection: PluginVersionRejection = { ...input, rejectedAt: now, hint: describeVersionRejection(input) };
+    this.versionRejections.delete(key);
+    this.versionRejections.set(key, rejection);
+    while (this.versionRejections.size > MAX_VERSION_REJECTIONS) {
+      const oldest = this.versionRejections.keys().next().value;
+      if (oldest === undefined) break;
+      this.versionRejections.delete(oldest);
+    }
+    return rejection;
+  }
+
+  clearVersionRejections(instanceId: string): void {
+    for (const [key, rejection] of this.versionRejections) {
+      if (rejection.instanceId === instanceId) this.versionRejections.delete(key);
+    }
+  }
+
+  /** Recent, unexpired version rejections, oldest first. */
+  getVersionRejections(now = Date.now()): PluginVersionRejection[] {
+    for (const [key, rejection] of this.versionRejections) {
+      if (now - rejection.rejectedAt > VERSION_REJECTION_TTL_MS) this.versionRejections.delete(key);
+    }
+    return Array.from(this.versionRejections.values(), (rejection) => ({ ...rejection }));
+  }
+
   getTopologySnapshot(): TopologySnapshot {
     return {
       peers: this.getPeers(),
@@ -907,6 +1067,11 @@ export class BridgeService implements StudioTransportQueue {
   refreshTopologyForRouting(signal?: AbortSignal): Promise<void> | undefined {
     if (signal?.aborted) throw new Error('Request aborted before topology resolution');
     return undefined;
+  }
+
+  /** A local primary's plugins match its version, so it supports every feature it advertises. */
+  supportsPrimaryFeature(feature: PrimaryProxyFeature): boolean {
+    return PRIMARY_PROXY_FEATURES.includes(feature);
   }
 
   resolveConnectedInstanceId(instanceId: string): string | undefined {
@@ -1088,72 +1253,133 @@ export class BridgeService implements StudioTransportQueue {
     timeoutMs = this.requestTimeout,
     signal?: AbortSignal,
     operationId?: string,
+    identity?: unknown,
   ): Promise<unknown> {
+    const admission = this.admitRequest(endpoint, data, targetPeerId, timeoutMs, signal, operationId, identity);
+    if (admission.kind === 'rejected') return Promise.reject(admission.failure);
+    if (admission.kind === 'pending') return admission.request.promise;
+    return this.replayRetained(admission.status, targetPeerId);
+  }
+
+  /**
+   * Admits an operation, or rejoins the identical retained one, without tying it
+   * to the caller: no caller signal can end it, and the bridge keeps it open for
+   * timeoutMs. Observe it with getRequestStatusEverywhere; ending that wait never
+   * cancels the operation.
+   */
+  submitRequest(
+    endpoint: string,
+    data: unknown,
+    targetPeerId: string,
+    timeoutMs = this.requestTimeout,
+    operationId?: string,
+    identity?: unknown,
+  ): Promise<RequestStatus> {
+    const admission = this.admitRequest(endpoint, data, targetPeerId, timeoutMs, undefined, operationId, identity);
+    if (admission.kind === 'rejected') return Promise.reject(admission.failure);
+    if (admission.kind === 'retained') return Promise.resolve(admission.status);
+    // The outcome is retained in the operation record; nobody awaits this waiter.
+    admission.request.promise.catch(() => undefined);
+    return Promise.resolve(this.getRequestStatus(admission.requestId)!);
+  }
+
+  /**
+   * Rejoins the operation already admitted under operationId exactly as an
+   * identical retry would, but never admits new work: resolves undefined when
+   * no such operation is retained. A caller whose payload is costly to prepare
+   * (for example, an asset upload) checks here before preparing it.
+   */
+  joinOperation(endpoint: string, targetPeerId: string, operationId: string, identity: unknown): Promise<JoinedOperation | undefined> {
+    let fingerprint: string;
+    try {
+      fingerprint = this.operationFingerprint(targetPeerId, endpoint, undefined, identity);
+    } catch {
+      return Promise.reject(new RequestFailure(`Request ${operationId} cannot be serialized; queued; not_executed`, 'request_serialization_failed', {
+        requestId: operationId, targetPeerId, stage: 'queued', outcome: 'not_executed', executionOutcome: 'not_executed',
+      }));
+    }
+    this.pruneOperations(Date.now());
+    const existing = this.operations.get(operationId);
+    if (!existing) return Promise.resolve(undefined);
+    if (existing.fingerprint !== fingerprint) return Promise.reject(this.operationCollision(operationId, existing));
+    const status = this.getRequestStatus(operationId)!;
+    const pending = this.pendingRequests.get(operationId);
+    return Promise.resolve({
+      status,
+      response: () => pending ? pending.promise : this.replayRetained(status, targetPeerId),
+    });
+  }
+
+  private operationFingerprint(targetPeerId: string, endpoint: string, data: unknown, identity: unknown): string {
+    return createHash('sha256').update(JSON.stringify(
+      identity === undefined ? { targetPeerId, endpoint, data } : { targetPeerId, endpoint, identity },
+    )).digest('hex');
+  }
+
+  private operationCollision(requestId: string, existing: OperationRecord): RequestFailure {
+    return new RequestFailure(
+      `Request ${requestId} already identifies a different operation; existing operation ${existing.status.stage}; not replayed`,
+      'operation_id_collision',
+      { requestId, targetPeerId: existing.status.targetPeerId, stage: existing.status.stage, outcome: 'unknown', ...observations(existing.status) },
+    );
+  }
+
+  // An operation's identity defaults to its payload. Callers whose dispatched
+  // payload is not reproducible on retry (for example, a freshly uploaded asset
+  // ID) supply the identity of their arguments instead.
+  private admitRequest(
+    endpoint: string,
+    data: unknown,
+    targetPeerId: string,
+    timeoutMs: number,
+    signal: AbortSignal | undefined,
+    operationId: string | undefined,
+    identity: unknown,
+  ): RequestAdmission {
     const requestId = operationId ?? randomUUID();
     const effectiveTimeoutMs = Math.max(1, timeoutMs);
     const details: RequestFailureDetails = { requestId, targetPeerId, stage: 'queued', outcome: 'not_executed', executionOutcome: 'not_executed' };
-    if (typeof requestId !== 'string' || requestId.trim().length === 0 || requestId.length > 128) {
-      return Promise.reject(new RequestFailure('operationId must be a nonempty string of at most 128 characters', 'invalid_operation_id', details));
+    const reject = (failure: RequestFailure): RequestAdmission => ({ kind: 'rejected', failure });
+    if (!isValidOperationId(requestId)) {
+      return reject(new RequestFailure('operationId must be a nonempty string of at most 128 characters', 'invalid_operation_id', details));
     }
     if (signal?.aborted) {
-      return Promise.reject(new RequestFailure(`Request aborted: ${requestId}; queued; not_executed`, 'request_aborted', details));
+      return reject(new RequestFailure(`Request aborted: ${requestId}; queued; not_executed`, 'request_aborted', details));
     }
     let requestBytes: number;
     let fingerprint: string;
     try {
       const target = this.getPeerById(targetPeerId);
-      fingerprint = createHash('sha256').update(JSON.stringify({ targetPeerId, endpoint, data })).digest('hex');
+      fingerprint = this.operationFingerprint(targetPeerId, endpoint, data, identity);
       requestBytes = Buffer.byteLength(JSON.stringify({
         kind: 'request', requestId, peerId: targetPeerId, target: target?.role,
         endpoint, data: data ?? null, remainingMs: effectiveTimeoutMs,
       }));
     } catch {
-      return Promise.reject(new RequestFailure(`Request ${requestId} cannot be serialized; queued; not_executed`, 'request_serialization_failed', details));
+      return reject(new RequestFailure(`Request ${requestId} cannot be serialized; queued; not_executed`, 'request_serialization_failed', details));
     }
     this.pruneOperations(Date.now());
     const existing = this.operations.get(requestId);
     if (existing) {
-      if (existing.fingerprint !== fingerprint) {
-        return Promise.reject(new RequestFailure(
-          `Request ${requestId} already identifies a different operation; existing operation ${existing.status.stage}; not replayed`,
-          'operation_id_collision',
-          { requestId, targetPeerId: existing.status.targetPeerId, stage: existing.status.stage, outcome: 'unknown', ...observations(existing.status) },
-        ));
-      }
+      if (existing.fingerprint !== fingerprint) return reject(this.operationCollision(requestId, existing));
       const pending = this.pendingRequests.get(requestId);
-      if (pending) return pending.promise;
-      const status = this.getRequestStatus(requestId)!;
-      if (status.state === 'settled' && !status.resultUnavailable) {
-        const error = status.error;
-        if (error && typeof error === 'object'
-          && 'name' in error && error.name === 'RequestFailure'
-          && 'code' in error && typeof error.code === 'string'
-          && 'message' in error && typeof error.message === 'string' && 'details' in error) {
-          const failureDetails = parseFailureDetails(error.details, { requestId, targetPeerId });
-          if (failureDetails) return Promise.reject(new RequestFailure(error.message, error.code, failureDetails));
-        }
-        return Object.hasOwn(status, 'error') ? Promise.reject(status.error) : Promise.resolve(status.response);
-      }
-      return Promise.reject(new RequestFailure(
-        `Request ${requestId} already exists: ${status.state}; ${status.stage}; ${status.outcome}; use get_request_status; not replayed`,
-        'operation_not_replayed',
-        { requestId, targetPeerId, stage: status.stage, outcome: status.executionOutcome === 'not_executed' ? 'not_executed' : 'unknown', ...observations(status) },
-      ));
+      if (pending) return { kind: 'pending', requestId, request: pending };
+      return { kind: 'retained', requestId, status: this.getRequestStatus(requestId)! };
     }
     if (requestBytes > MAX_REQUEST_BYTES) {
-      return Promise.reject(new RequestFailure(
+      return reject(new RequestFailure(
         `Request ${requestId} is ${requestBytes} bytes at server_send; limit ${MAX_REQUEST_BYTES} bytes; queued; not_executed`,
         'request_too_large', { ...details, bytes: requestBytes, limitBytes: MAX_REQUEST_BYTES, transportStage: 'server_send' },
       ));
     }
     if (this.pendingRequests.size >= MAX_PENDING_REQUESTS || this.pendingRequestBytes + requestBytes > MAX_PENDING_REQUEST_BYTES) {
-      return Promise.reject(new RequestFailure(
+      return reject(new RequestFailure(
         `Request ${requestId} rejected at admission: pending capacity exceeded (${this.pendingRequests.size}/${MAX_PENDING_REQUESTS} requests, ${this.pendingRequestBytes + requestBytes}/${MAX_PENDING_REQUEST_BYTES} bytes); queued; not_executed`,
         'request_capacity_exceeded', { ...details, bytes: this.pendingRequestBytes + requestBytes, limitBytes: MAX_PENDING_REQUEST_BYTES },
       ));
     }
 
-    const { promise, resolve, reject } = Promise.withResolvers<unknown>();
+    const { promise, resolve, reject: rejectWaiter } = Promise.withResolvers<unknown>();
     const abortListener = () => {
       const pending = this.pendingRequests.get(requestId);
       if (pending) this.endRequestWaiter(pending, 'aborted', 'Request aborted');
@@ -1165,7 +1391,7 @@ export class BridgeService implements StudioTransportQueue {
     const now = Date.now();
     const request: PendingRequest = {
       id: requestId, endpoint, data, targetPeerId, timestamp: now,
-      resolve, reject, promise, timeoutId, timeoutMs: effectiveTimeoutMs, requestBytes,
+      resolve, reject: rejectWaiter, promise, timeoutId, timeoutMs: effectiveTimeoutMs, requestBytes,
       abortSignal: signal, abortListener,
     };
     this.pendingRequests.set(requestId, request);
@@ -1179,7 +1405,29 @@ export class BridgeService implements StudioTransportQueue {
     if (signal?.aborted) abortListener();
     const target = this.getPeerById(targetPeerId);
     if (this.pendingRequests.has(requestId) && target) this.notifyRequestAvailable(target.transportPeerId);
-    return promise;
+    return { kind: 'pending', requestId, request };
+  }
+
+  // Identical retries of a finished operation recover its retained outcome and
+  // never dispatch again.
+  private replayRetained(status: RequestStatus, targetPeerId: string): Promise<unknown> {
+    const { requestId } = status;
+    if (status.state === 'settled' && !status.resultUnavailable) {
+      const error = status.error;
+      if (error && typeof error === 'object'
+        && 'name' in error && error.name === 'RequestFailure'
+        && 'code' in error && typeof error.code === 'string'
+        && 'message' in error && typeof error.message === 'string' && 'details' in error) {
+        const failureDetails = parseFailureDetails(error.details, { requestId, targetPeerId });
+        if (failureDetails) return Promise.reject(new RequestFailure(error.message, error.code, failureDetails));
+      }
+      return Object.hasOwn(status, 'error') ? Promise.reject(status.error) : Promise.resolve(status.response);
+    }
+    return Promise.reject(new RequestFailure(
+      `Request ${requestId} already exists: ${status.state}; ${status.stage}; ${status.outcome}; use get_request_status; not replayed`,
+      'operation_not_replayed',
+      { requestId, targetPeerId, stage: status.stage, outcome: status.executionOutcome === 'not_executed' ? 'not_executed' : 'unknown', ...observations(status) },
+    ));
   }
 
   private endRequestWaiter(
@@ -1199,6 +1447,7 @@ export class BridgeService implements StudioTransportQueue {
       operation.updatedAt = Date.now();
       this.operations.delete(request.id);
       this.operations.set(request.id, operation);
+      this.notifyLifecycleWaiters(request.id);
     }
     if (state !== 'disconnected') {
       this.notifyRequestCancelled(request, state === 'timed_out' ? 'timeout' : 'aborted');
@@ -1401,6 +1650,7 @@ export class BridgeService implements StudioTransportQueue {
       else request.resolve(response);
     }
     this.pendingCancellations.delete(requestId);
+    this.notifyLifecycleWaiters(requestId);
     this.pruneOperations(now);
     if (operation.transportPeerId) this.notifyRequestAvailable(operation.transportPeerId);
     return 'accepted';
@@ -1422,8 +1672,57 @@ export class BridgeService implements StudioTransportQueue {
     return status;
   }
 
-  async getRequestStatusEverywhere(requestId: string): Promise<RequestStatus | undefined> {
+  private notifyLifecycleWaiters(requestId: string): void {
+    for (const notify of this.lifecycleWaiters.get(requestId) ?? []) notify();
+  }
+
+  // A late Studio response can settle only an operation Studio picked up; one
+  // whose waiter ended while it was still queued was never sent and never will be.
+  private canStillSettle(requestId: string): boolean {
+    this.pruneOperations(Date.now());
+    const operation = this.operations.get(requestId);
+    if (!operation || operation.status.state === 'settled') return false;
+    return operation.status.state === 'pending' || operation.transportPeerId !== undefined;
+  }
+
+  /**
+   * Returns the retained status, first waiting up to waitMs while the operation
+   * can still settle: while it is pending, or after a timeout, abort, or
+   * disconnect once Studio had picked it up, since a late Studio response can
+   * still settle it. An operation that can no longer settle returns at once, or
+   * as soon as it gets there. The wait also ends on its deadline or signal;
+   * ending it never cancels or rolls back the operation.
+   */
+  async waitForRequestStatus(requestId: string, waitMs = 0, signal?: AbortSignal): Promise<RequestStatus | undefined> {
+    const boundedWaitMs = Math.min(Math.max(0, waitMs), MAX_OPERATION_WAIT_MS);
+    if (boundedWaitMs === 0 || signal?.aborted || !this.canStillSettle(requestId)) return this.getRequestStatus(requestId);
+    const { promise: deadline, resolve: endWait } = Promise.withResolvers<'deadline'>();
+    const reachDeadline = () => endWait('deadline');
+    const timeoutId = setTimeout(reachDeadline, boundedWaitMs);
+    signal?.addEventListener('abort', reachDeadline, { once: true });
+    let waiters = this.lifecycleWaiters.get(requestId);
+    if (!waiters) this.lifecycleWaiters.set(requestId, waiters = new Set());
+    try {
+      while (this.canStillSettle(requestId)) {
+        const { promise: transition, resolve: wake } = Promise.withResolvers<'transition'>();
+        const notify = () => wake('transition');
+        waiters.add(notify);
+        try {
+          if (await Promise.race([transition, deadline]) === 'deadline') break;
+        } finally {
+          waiters.delete(notify);
+        }
+      }
+    } finally {
+      clearTimeout(timeoutId);
+      signal?.removeEventListener('abort', reachDeadline);
+      if (waiters.size === 0) this.lifecycleWaiters.delete(requestId);
+    }
     return this.getRequestStatus(requestId);
+  }
+
+  async getRequestStatusEverywhere(requestId: string, waitMs = 0, signal?: AbortSignal): Promise<RequestStatus | undefined> {
+    return this.waitForRequestStatus(requestId, waitMs, signal);
   }
 
   private pruneOperations(now: number): void {
@@ -1433,6 +1732,7 @@ export class BridgeService implements StudioTransportQueue {
       this.operations.delete(requestId);
       this.retainedResults.delete(requestId);
       this.retainedResultBytes -= operation.resultBytes;
+      this.notifyLifecycleWaiters(requestId);
     }
     while (this.operations.size > MAX_OPERATION_RECORDS) {
       let removed = false;
@@ -1441,6 +1741,7 @@ export class BridgeService implements StudioTransportQueue {
         this.operations.delete(requestId);
         this.retainedResults.delete(requestId);
         this.retainedResultBytes -= operation.resultBytes;
+        this.notifyLifecycleWaiters(requestId);
         removed = true;
         break;
       }

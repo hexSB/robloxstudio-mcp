@@ -1,20 +1,13 @@
 import * as fs from 'fs/promises';
-import type { Stats } from 'fs';
-import { randomUUID } from 'crypto';
 import * as os from 'os';
 import * as path from 'path';
-import { setTimeout as delayTimer } from 'node:timers/promises';
+import { renameWithSharingRetries, withRegistryLock } from './registry-lock.js';
 
 const REGISTRY_VERSION = 1;
-const LOCK_STALE_MS = 10000;
-const LOCK_RETRY_MS = 25;
-const LOCK_TIMEOUT_MS = 15000;
 const EVENT_RETENTION_DAYS = 2;
 const TERMINAL_RECORD_RETENTION_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_CONFIRMED_EXIT_MISSES = 2;
 const DEFAULT_CONFIRMED_EXIT_GRACE_MS = 5000;
-const activeLockTokens = new Set<string>();
-const activeLockPaths = new Set<string>();
 
 export type ManagedInstanceLifecycleState = 'launching' | 'connected' | 'exited' | 'failed';
 
@@ -77,12 +70,6 @@ export interface RegistryEvent {
   action?: string;
 }
 
-interface RegistryLockOwner {
-  pid: number;
-  token: string;
-  createdAt: number;
-}
-
 export function defaultManagedInstanceRegistryDir(): string {
   if (process.env.ROBLOXSTUDIO_MCP_MANAGED_INSTANCE_REGISTRY_DIR) {
     return process.env.ROBLOXSTUDIO_MCP_MANAGED_INSTANCE_REGISTRY_DIR;
@@ -97,10 +84,6 @@ export function defaultManagedInstanceRegistryDir(): string {
   }
 
   return path.join(os.homedir(), '.local', 'state', 'robloxstudio-mcp', 'managed-instances', 'v1');
-}
-
-function delay(ms: number): Promise<void> {
-  return delayTimer(ms, undefined, { ref: false });
 }
 
 function ymd(timestamp: number): string {
@@ -124,26 +107,6 @@ function isRecord(value: unknown): value is ManagedInstanceRegistryRecord {
     typeof record.bootId === 'string';
 }
 
-function isLockOwner(value: unknown): value is RegistryLockOwner {
-  if (!value || typeof value !== 'object') return false;
-  const owner = value as Partial<RegistryLockOwner>;
-  return Number.isInteger(owner.pid) &&
-    (owner.pid as number) > 0 &&
-    typeof owner.token === 'string' &&
-    owner.token.length > 0 &&
-    typeof owner.createdAt === 'number';
-}
-
-function isProcessAlive(pid: number): boolean {
-  if (pid === process.pid) return true;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
-
 export class ManagedInstanceRegistry {
   readonly dir: string;
 
@@ -152,11 +115,11 @@ export class ManagedInstanceRegistry {
   }
 
   async upsert(record: ManagedInstanceRegistryRecord): Promise<void> {
-    await this.withLock(() => this.writeRecordUnlocked(record));
+    await this.withLock('upsert', () => this.writeRecordUnlocked(record));
   }
 
   async attachInstanceId(recordId: string, instanceId: string): Promise<void> {
-    await this.withLock(async () => {
+    await this.withLock('attachInstanceId', async () => {
       const record = await this.readRecordUnlocked(recordId);
       if (!record) return;
       record.instanceId = instanceId;
@@ -165,39 +128,32 @@ export class ManagedInstanceRegistry {
     });
   }
 
+  // Records are replaced by atomic rename, so reads need no lock; only writes take it.
   async findOpenByInstanceId(instanceId: string, options: RegistrySweepOptions): Promise<ManagedInstanceRegistryRecord | undefined> {
-    return this.withLock(async () => {
-      await this.sweepUnlocked(options);
-      return (await this.readOpenRecordsUnlocked()).find((record) => record.instanceId === instanceId);
-    });
+    await this.sweep(options);
+    return (await this.readOpenRecordsUnlocked()).find((record) => record.instanceId === instanceId);
   }
 
   async findAnyByInstanceId(instanceId: string): Promise<ManagedInstanceRegistryRecord | undefined> {
-    return this.withLock(async () =>
-      (await this.readRecordsUnlocked()).find((record) => record.instanceId === instanceId),
-    );
+    return (await this.readRecordsUnlocked()).find((record) => record.instanceId === instanceId);
   }
 
   async findAnyByRecordId(recordId: string, options?: RegistrySweepOptions): Promise<ManagedInstanceRegistryRecord | undefined> {
-    return this.withLock(async () => {
-      if (options) await this.sweepUnlocked(options);
-      return (await this.readRecordsUnlocked()).find((record) => record.recordId === recordId);
-    });
+    if (options) await this.sweep(options);
+    return this.readRecordUnlocked(recordId);
   }
 
   async listOpen(options: RegistrySweepOptions): Promise<ManagedInstanceRegistryRecord[]> {
-    return this.withLock(async () => {
-      await this.sweepUnlocked(options);
-      return this.readOpenRecordsUnlocked();
-    });
+    await this.sweep(options);
+    return this.readOpenRecordsUnlocked();
   }
 
   async listOpenUnchecked(): Promise<ManagedInstanceRegistryRecord[]> {
-    return this.withLock(() => this.readOpenRecordsUnlocked());
+    return this.readOpenRecordsUnlocked();
   }
 
   async markClosed(recordId: string, closedAt = Date.now()): Promise<void> {
-    await this.withLock(async () => {
+    await this.withLock('markClosed', async () => {
       const record = await this.readRecordUnlocked(recordId);
       if (!record) return;
       record.closedAt = closedAt;
@@ -206,120 +162,163 @@ export class ManagedInstanceRegistry {
   }
 
   async delete(recordId: string): Promise<void> {
-    await this.withLock(() => this.deleteRecordUnlocked(recordId));
-  }
-
-  async sweep(options: RegistrySweepOptions): Promise<void> {
-    await this.withLock(() => this.sweepUnlocked(options));
+    await this.withLock('delete', () => this.deleteRecordUnlocked(recordId));
   }
 
   async logEvent(event: RegistryEvent, now = Date.now()): Promise<void> {
-    await this.withLock(() => this.appendEventUnlocked(event, now));
+    await this.withLock('logEvent', () => this.appendEventUnlocked(event, now));
   }
 
-  private async withLock<T>(fn: () => T | Promise<T>): Promise<T> {
-    await this.ensureDir();
-    const lockDir = path.join(this.dir, '.lock');
-    const deadline = Date.now() + LOCK_TIMEOUT_MS;
-    const owner: RegistryLockOwner = {
-      pid: process.pid,
-      token: randomUUID(),
-      createdAt: Date.now(),
+  // Process observation and baseplate cleanup can be slow (they may spawn PowerShell), so
+  // they run outside the lock. Each record change is committed under the lock only if the
+  // record file still has the contents the decision was based on.
+  async sweep(options: RegistrySweepOptions): Promise<void> {
+    const now = options.now ?? Date.now();
+    await this.withLock('sweep.events', () => this.cleanupOldEventLogsUnlocked(now));
+
+    for (const file of await this.recordFilesUnlocked()) {
+      let raw: string;
+      try {
+        raw = await fs.readFile(file, 'utf8');
+      } catch {
+        continue;
+      }
+      const decision = await this.decideSweep(raw, options, now);
+      if (!decision) continue;
+
+      const applied = await this.withLock('sweep.commit', async () => {
+        let current: string;
+        try {
+          current = await fs.readFile(file, 'utf8');
+        } catch {
+          return false;
+        }
+        if (current !== raw) return false;
+        if (decision.remove) await fs.rm(file, { force: true });
+        else if (decision.replacement) await this.writeRecordUnlocked(decision.replacement);
+        if (decision.event) await this.appendEventUnlocked(decision.event, now);
+        return true;
+      });
+      if (applied && decision.cleanup && decision.replacement) await this.cleanupRecord(options, decision.replacement);
+    }
+  }
+
+  private async decideSweep(raw: string, options: RegistrySweepOptions, now: number): Promise<{
+    remove?: boolean;
+    replacement?: ManagedInstanceRegistryRecord;
+    event?: RegistryEvent;
+    cleanup?: boolean;
+  } | undefined> {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return {
+        remove: true,
+        event: { event: 'registry_pruned_malformed_record', reason: 'parse_error', action: 'deleted_record' },
+      };
+    }
+    const version = parsed && typeof parsed === 'object' ? (parsed as { version?: unknown }).version : undefined;
+    if (typeof version === 'number' && version > REGISTRY_VERSION) return undefined;
+    if (!isRecord(parsed)) {
+      return {
+        remove: true,
+        event: { event: 'registry_pruned_malformed_record', reason: 'invalid_shape', action: 'deleted_record' },
+      };
+    }
+
+    const terminalAt = parsed.closedAt ?? parsed.exitedAt;
+    if (terminalAt !== undefined) {
+      if (now - terminalAt <= TERMINAL_RECORD_RETENTION_MS) return undefined;
+      return {
+        remove: true,
+        event: {
+          event: 'registry_pruned_terminal_record',
+          recordId: parsed.recordId,
+          instanceId: parsed.instanceId,
+          source: parsed.source,
+          reason: 'terminal_retention_expired',
+          action: 'deleted_record',
+        },
+      };
+    }
+
+    const record: ManagedInstanceRegistryRecord = { ...parsed };
+    const exited = (exitedAt: number, reason: string, previousBoot: boolean) => {
+      record.state = record.state === 'failed' ? 'failed' : 'exited';
+      record.exitedAt = exitedAt;
+      record.closedAt = exitedAt;
+      return {
+        replacement: record,
+        cleanup: true,
+        event: {
+          event: previousBoot ? 'registry_marked_previous_boot_exited' : 'registry_marked_process_exited',
+          recordId: record.recordId,
+          instanceId: record.instanceId,
+          source: record.source,
+          reason,
+          action: 'marked_exited_and_cleaned_baseplate',
+        },
+      };
     };
 
-    for (;;) {
-      try {
-        await fs.mkdir(lockDir);
-        activeLockTokens.add(owner.token);
-        activeLockPaths.add(lockDir);
-        try {
-          await fs.writeFile(path.join(lockDir, 'owner.json'), `${JSON.stringify(owner)}\n`, {
-            encoding: 'utf8',
-            flag: 'wx',
-          });
-        } catch (error) {
-          activeLockTokens.delete(owner.token);
-          activeLockPaths.delete(lockDir);
-          await fs.rm(lockDir, { recursive: true, force: true });
-          throw error;
-        }
-        break;
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== 'EEXIST') throw error;
-
-        try {
-          const stat = await fs.stat(lockDir);
-          const currentOwner = await this.readLockOwner(lockDir, stat.isDirectory());
-          const ownerIsActive = currentOwner?.pid === process.pid
-            ? activeLockTokens.has(currentOwner.token)
-            : currentOwner
-              ? isProcessAlive(currentOwner.pid)
-              : undefined;
-          if (ownerIsActive === false || (
-            currentOwner === undefined &&
-            !activeLockPaths.has(lockDir) &&
-            Date.now() - stat.mtimeMs > LOCK_STALE_MS
-          )) {
-            if (await this.isInspectedLock(lockDir, stat, currentOwner)) {
-              await fs.rm(lockDir, { recursive: true, force: true });
-            }
-            continue;
-          }
-        } catch {
-          continue;
-        }
-
-        if (Date.now() > deadline) {
-          throw new Error(`Timed out waiting for managed instance registry lock: ${lockDir}`);
-        }
-        await delay(LOCK_RETRY_MS);
-      }
+    if (parsed.bootId !== options.currentBootId &&
+        options.currentBootId && !options.currentBootId.endsWith(':unknown-boot') &&
+        parsed.bootId && !parsed.bootId.endsWith(':unknown-boot')) {
+      record.failureReason ??= 'Studio process belongs to a previous host boot.';
+      return exited(now, 'boot_id_changed', true);
     }
 
-    try {
-      return await fn();
-    } finally {
-      try {
-        const stat = await fs.stat(lockDir);
-        const currentOwner = await this.readLockOwner(lockDir, stat.isDirectory());
-        if (currentOwner?.pid === owner.pid && currentOwner.token === owner.token) {
-          await fs.rm(lockDir, { recursive: true, force: true });
-        }
-      } catch {
-        // The lock was already reclaimed or removed.
-      } finally {
-        activeLockTokens.delete(owner.token);
-        activeLockPaths.delete(lockDir);
-      }
+    if (!options.observeProcess || !(parsed.nativeProcessId || parsed.spawnPid)) return undefined;
+
+    const observation = await options.observeProcess({ ...parsed });
+    const previousObservationAt = parsed.lastProcessObservationAt;
+    // Older evidence (e.g. a snapshot started before this launch) never overrides newer.
+    if (previousObservationAt !== undefined && observation.observedAt < previousObservationAt) return undefined;
+    record.lastProcessObservationAt = observation.observedAt;
+    if (observation.status === 'unknown') {
+      record.processObservationStatus = 'unknown';
+      record.lastProcessObservationError = observation.error;
+      record.consecutiveConfirmedMisses = 0;
+      record.firstConfirmedMissAt = undefined;
+      return { replacement: record };
     }
+
+    record.lastSuccessfulProcessObservationAt = observation.observedAt;
+    record.lastProcessObservationError = undefined;
+    if (observation.status === 'running') {
+      record.processObservationStatus = 'running';
+      record.consecutiveConfirmedMisses = 0;
+      record.firstConfirmedMissAt = undefined;
+      return { replacement: record };
+    }
+
+    // A first miss can share the running observation's timestamp, just as in the in-memory manager.
+    const isNewMiss = parsed.processObservationStatus !== 'not_running' || previousObservationAt !== observation.observedAt;
+    record.processObservationStatus = 'not_running';
+    if (isNewMiss) {
+      record.consecutiveConfirmedMisses = (record.consecutiveConfirmedMisses ?? 0) + 1;
+      record.firstConfirmedMissAt ??= observation.observedAt;
+    }
+    const requiredMisses = options.confirmedExitMisses ?? DEFAULT_CONFIRMED_EXIT_MISSES;
+    const graceMs = options.confirmedExitGraceMs ?? DEFAULT_CONFIRMED_EXIT_GRACE_MS;
+    const confirmedAbsent = observation.reason === 'identity_mismatch' || (
+      isNewMiss &&
+      (record.consecutiveConfirmedMisses ?? 0) >= requiredMisses &&
+      observation.observedAt - (record.firstConfirmedMissAt ?? observation.observedAt) >= graceMs
+    );
+    if (!confirmedAbsent) return { replacement: record };
+
+    record.failureReason = observation.reason === 'identity_mismatch'
+      ? 'Studio process identity changed; the retained PID was not reused.'
+      : record.instanceId
+        ? 'Studio process exited.'
+        : 'Studio process exited before the MCP plugin connected.';
+    return exited(observation.observedAt, observation.reason === 'identity_mismatch' ? 'identity_mismatch' : 'pid_not_running', false);
   }
 
-  private async readLockOwner(lockPath: string, isDirectory: boolean): Promise<RegistryLockOwner | undefined> {
-    try {
-      const contents = await fs.readFile(
-        isDirectory ? path.join(lockPath, 'owner.json') : lockPath,
-        'utf8',
-      );
-      const parsed = JSON.parse(contents);
-      return isLockOwner(parsed) ? parsed : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
-  // The inspected owner can release, and another holder can take the lock, while this
-  // waiter decides. Reclaim only the instance that was judged abandoned: the same owner
-  // token, or for an unreadable owner the same unchanged directory entry.
-  private async isInspectedLock(
-    lockPath: string,
-    inspected: Stats,
-    inspectedOwner: RegistryLockOwner | undefined,
-  ): Promise<boolean> {
-    const current = await fs.stat(lockPath);
-    const currentOwner = await this.readLockOwner(lockPath, current.isDirectory());
-    if (inspectedOwner) return currentOwner?.token === inspectedOwner.token;
-    return currentOwner === undefined && current.ino === inspected.ino && current.mtimeMs === inspected.mtimeMs;
+  private withLock<T>(operation: string, fn: () => T | Promise<T>): Promise<T> {
+    return withRegistryLock(this.dir, operation, fn);
   }
 
   private async ensureDir() {
@@ -331,6 +330,7 @@ export class ManagedInstanceRegistry {
   }
 
   private async recordFilesUnlocked(): Promise<string[]> {
+    await this.ensureDir();
     return (await fs.readdir(this.dir))
       .filter((name) => name.endsWith('.json'))
       .map((name) => path.join(this.dir, name));
@@ -374,7 +374,11 @@ export class ManagedInstanceRegistry {
     } finally {
       await fd.close();
     }
-    await fs.rename(tmpPath, finalPath);
+    try {
+      await renameWithSharingRetries(tmpPath, finalPath);
+    } finally {
+      await fs.rm(tmpPath, { force: true });
+    }
   }
 
   private async deleteRecordUnlocked(recordId: string): Promise<void> {
@@ -390,6 +394,7 @@ export class ManagedInstanceRegistry {
   }
 
   private async cleanupOldEventLogsUnlocked(now: number): Promise<void> {
+    await this.ensureDir();
     const cutoff = ymd(now - EVENT_RETENTION_DAYS * 24 * 60 * 60 * 1000);
     for (const name of await fs.readdir(this.dir)) {
       const date = eventLogDate(name);
@@ -406,156 +411,13 @@ export class ManagedInstanceRegistry {
     try {
       await options.cleanupRecord?.(record);
     } catch {
-      await this.appendEventUnlocked({
+      await this.logEvent({
         event: 'registry_cleanup_failed',
         recordId: record.recordId,
         instanceId: record.instanceId,
         source: record.source,
         reason: 'cleanup_record_error',
       }, options.now ?? Date.now());
-    }
-  }
-
-  private async sweepUnlocked(options: RegistrySweepOptions): Promise<void> {
-    const now = options.now ?? Date.now();
-    await this.cleanupOldEventLogsUnlocked(now);
-
-    for (const file of await this.recordFilesUnlocked()) {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(await fs.readFile(file, 'utf8'));
-      } catch {
-        await fs.rm(file, { force: true });
-        await this.appendEventUnlocked({
-          event: 'registry_pruned_malformed_record',
-          reason: 'parse_error',
-          action: 'deleted_record',
-        }, now);
-        continue;
-      }
-
-      if (!parsed || typeof parsed !== 'object') {
-        await fs.rm(file, { force: true });
-        await this.appendEventUnlocked({
-          event: 'registry_pruned_malformed_record',
-          reason: 'invalid_shape',
-          action: 'deleted_record',
-        }, now);
-        continue;
-      }
-
-      const version = (parsed as { version?: unknown }).version;
-      if (typeof version === 'number' && version > REGISTRY_VERSION) continue;
-
-      if (!isRecord(parsed)) {
-        await fs.rm(file, { force: true });
-        await this.appendEventUnlocked({
-          event: 'registry_pruned_malformed_record',
-          reason: 'invalid_shape',
-          action: 'deleted_record',
-        }, now);
-        continue;
-      }
-
-      const terminalAt = parsed.closedAt ?? parsed.exitedAt;
-      if (terminalAt !== undefined) {
-        if (now - terminalAt > TERMINAL_RECORD_RETENTION_MS) {
-          await fs.rm(file, { force: true });
-          await this.appendEventUnlocked({
-            event: 'registry_pruned_terminal_record',
-            recordId: parsed.recordId,
-            instanceId: parsed.instanceId,
-            source: parsed.source,
-            reason: 'terminal_retention_expired',
-            action: 'deleted_record',
-          }, now);
-        }
-        continue;
-      }
-
-      if (parsed.bootId !== options.currentBootId &&
-          options.currentBootId && !options.currentBootId.endsWith(':unknown-boot') &&
-          parsed.bootId && !parsed.bootId.endsWith(':unknown-boot')) {
-        await this.cleanupRecord(options, parsed);
-        parsed.state = parsed.state === 'failed' ? 'failed' : 'exited';
-        parsed.exitedAt = now;
-        parsed.closedAt = now;
-        parsed.failureReason ??= 'Studio process belongs to a previous host boot.';
-        await this.writeRecordUnlocked(parsed);
-        await this.appendEventUnlocked({
-          event: 'registry_marked_previous_boot_exited',
-          recordId: parsed.recordId,
-          instanceId: parsed.instanceId,
-          source: parsed.source,
-          reason: 'boot_id_changed',
-          action: 'marked_exited_and_cleaned_baseplate',
-        }, now);
-        continue;
-      }
-
-      if (!options.observeProcess || !(parsed.nativeProcessId || parsed.spawnPid)) continue;
-
-      const observation = await options.observeProcess(parsed);
-      const previousObservationAt = parsed.lastProcessObservationAt;
-      // Older evidence (e.g. a snapshot started before this launch) never overrides newer.
-      if (previousObservationAt !== undefined && observation.observedAt < previousObservationAt) continue;
-      if (observation.status === 'unknown') {
-        parsed.processObservationStatus = 'unknown';
-        parsed.lastProcessObservationAt = observation.observedAt;
-        parsed.lastProcessObservationError = observation.error;
-        parsed.consecutiveConfirmedMisses = 0;
-        parsed.firstConfirmedMissAt = undefined;
-        await this.writeRecordUnlocked(parsed);
-        continue;
-      }
-
-      parsed.lastSuccessfulProcessObservationAt = observation.observedAt;
-      parsed.lastProcessObservationAt = observation.observedAt;
-      parsed.lastProcessObservationError = undefined;
-      if (observation.status === 'running') {
-        parsed.processObservationStatus = 'running';
-        parsed.consecutiveConfirmedMisses = 0;
-        parsed.firstConfirmedMissAt = undefined;
-        await this.writeRecordUnlocked(parsed);
-        continue;
-      }
-
-      const isNewObservation = previousObservationAt !== observation.observedAt;
-      parsed.processObservationStatus = 'not_running';
-      if (previousObservationAt !== observation.observedAt) {
-        parsed.consecutiveConfirmedMisses = (parsed.consecutiveConfirmedMisses ?? 0) + 1;
-        parsed.firstConfirmedMissAt ??= observation.observedAt;
-      }
-      const requiredMisses = options.confirmedExitMisses ?? DEFAULT_CONFIRMED_EXIT_MISSES;
-      const graceMs = options.confirmedExitGraceMs ?? DEFAULT_CONFIRMED_EXIT_GRACE_MS;
-      const confirmedAbsent = observation.reason === 'identity_mismatch' || (
-        isNewObservation &&
-        (parsed.consecutiveConfirmedMisses ?? 0) >= requiredMisses &&
-        observation.observedAt - (parsed.firstConfirmedMissAt ?? observation.observedAt) >= graceMs
-      );
-      if (!confirmedAbsent) {
-        await this.writeRecordUnlocked(parsed);
-        continue;
-      }
-
-      await this.cleanupRecord(options, parsed);
-      parsed.state = parsed.state === 'failed' ? 'failed' : 'exited';
-      parsed.exitedAt = observation.observedAt;
-      parsed.closedAt = observation.observedAt;
-      parsed.failureReason = observation.reason === 'identity_mismatch'
-        ? 'Studio process identity changed; the retained PID was not reused.'
-        : parsed.instanceId
-          ? 'Studio process exited.'
-          : 'Studio process exited before the MCP plugin connected.';
-      await this.writeRecordUnlocked(parsed);
-      await this.appendEventUnlocked({
-        event: 'registry_marked_process_exited',
-        recordId: parsed.recordId,
-        instanceId: parsed.instanceId,
-        source: parsed.source,
-        reason: observation.reason === 'identity_mismatch' ? 'identity_mismatch' : 'pid_not_running',
-        action: 'marked_exited_and_cleaned_baseplate',
-      }, now);
     }
   }
 }

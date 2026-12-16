@@ -192,14 +192,20 @@ describe('HTTP Server', () => {
         line_range: '42',
         instance_id: 'place:test',
       });
-      expect(editScriptLines).toHaveBeenLastCalledWith('game.ServerScriptService.Main', 'old', 'new', 42, 'place:test');
+      expect(editScriptLines).toHaveBeenLastCalledWith(
+        'game.ServerScriptService.Main',
+        [{ oldString: 'old', newString: 'new', startLine: 42 }],
+        { expectedRevision: undefined, dryRun: undefined },
+        'place:test',
+        undefined,
+      );
 
       await TOOL_HANDLERS.delete_script_lines(fakeTools, {
         instancePath: 'game.ServerScriptService.Main',
         line_range: '10-12',
         instance_id: 'place:test',
       });
-      expect(deleteScriptLines).toHaveBeenLastCalledWith('game.ServerScriptService.Main', 10, 12, 'place:test');
+      expect(deleteScriptLines).toHaveBeenLastCalledWith('game.ServerScriptService.Main', 10, 12, 'place:test', undefined, undefined);
 
       await TOOL_HANDLERS.edit_script_lines(fakeTools, {
         instancePath: 'game.ServerScriptService.Main',
@@ -208,7 +214,64 @@ describe('HTTP Server', () => {
         startLine: 99,
         instance_id: 'place:test',
       });
-      expect(editScriptLines).toHaveBeenLastCalledWith('game.ServerScriptService.Main', 'old', 'new', undefined, 'place:test');
+      expect(editScriptLines).toHaveBeenLastCalledWith(
+        'game.ServerScriptService.Main',
+        [{ oldString: 'old', newString: 'new', startLine: undefined }],
+        { expectedRevision: undefined, dryRun: undefined },
+        'place:test',
+        undefined,
+      );
+    });
+
+    test('edit_script_lines maps batched edits, revision, preview, and operation identity', async () => {
+      const editScriptLines = jest.fn(async () => ({ content: [] }));
+      const fakeTools = { editScriptLines } as unknown as RobloxStudioTools;
+
+      await TOOL_HANDLERS.edit_script_lines(fakeTools, {
+        instancePath: 'game.ServerScriptService.Main',
+        edits: [
+          { old_string: 'local a = 1', new_string: 'local a = 2' },
+          { old_string: 'end', new_string: 'end -- done', line_range: '7' },
+        ],
+        expected_revision: '120:12345',
+        dry_run: true,
+        operation_id: 'op-edit',
+        instance_id: 'place:test',
+      });
+      expect(editScriptLines).toHaveBeenLastCalledWith(
+        'game.ServerScriptService.Main',
+        [
+          { oldString: 'local a = 1', newString: 'local a = 2', startLine: undefined },
+          { oldString: 'end', newString: 'end -- done', startLine: 7 },
+        ],
+        { expectedRevision: '120:12345', dryRun: true },
+        'place:test',
+        'op-edit',
+      );
+    });
+
+    test('edit_script_lines rejects ambiguous or malformed edit batches before dispatch', async () => {
+      const editScriptLines = jest.fn(async () => ({ content: [] }));
+      const fakeTools = { editScriptLines } as unknown as RobloxStudioTools;
+      const invoke = (body: Record<string, unknown>) => Promise.resolve().then(() => TOOL_HANDLERS.edit_script_lines(fakeTools, {
+        instancePath: 'game.ServerScriptService.Main',
+        ...body,
+      }));
+
+      await expect(invoke({
+        old_string: 'a', new_string: 'b', edits: [{ old_string: 'c', new_string: 'd' }],
+      })).rejects.toThrow(/either edits or old_string/);
+      await expect(invoke({ edits: [] })).rejects.toThrow(/nonempty array/);
+      await expect(invoke({ edits: 'a' })).rejects.toThrow(/nonempty array/);
+      await expect(invoke({ edits: [{ old_string: 'a' }] })).rejects.toThrow(/edits\[0\] requires old_string and new_string/);
+      await expect(invoke({
+        edits: [{ old_string: 'a', new_string: 'b' }, { old_string: 'c', new_string: 'd', line_range: '3-4' }],
+      })).rejects.toThrow(/edits\[1\] line_range must be a single line/);
+      await expect(invoke({
+        edits: Array.from({ length: 101 }, () => ({ old_string: 'a', new_string: 'b' })),
+      })).rejects.toThrow(/at most 100 edits/);
+      await expect(invoke({ new_string: 'b' })).rejects.toThrow(/old_string, and new_string are required/);
+      expect(editScriptLines).not.toHaveBeenCalled();
     });
 
     test('script line tools reject unsupported line_range shapes', async () => {
@@ -253,14 +316,49 @@ describe('HTTP Server', () => {
     test('multiplayer handler forwards only supported start arguments', async () => {
       const multiplayerPlaytest = jest.fn(async () => ({ content: [] }));
       const fakeTools = { multiplayerPlaytest } as unknown as RobloxStudioTools;
+      const { signal } = new AbortController();
 
       await TOOL_HANDLERS.multiplayer_playtest(fakeTools, {
         action: 'start',
         numPlayers: 2,
         timeout: 5,
+        ready_timeout_s: 30,
         instance_id: 'place:test',
+      }, { signal });
+      expect(multiplayerPlaytest).toHaveBeenLastCalledWith('start', 2, undefined, undefined, undefined, 5, 'place:test', 30, signal);
+    });
+
+    test('solo_playtest handler forwards ready_timeout_s and the cancellation signal', async () => {
+      const soloPlaytest = jest.fn(async () => ({ content: [] }));
+      const { signal } = new AbortController();
+      await TOOL_HANDLERS.solo_playtest({ soloPlaytest } as unknown as RobloxStudioTools, { action: 'start', ready_timeout_s: 45 }, { signal });
+      expect(soloPlaytest).toHaveBeenLastCalledWith('start', undefined, undefined, undefined, 45, signal);
+    });
+
+    test('runtime eval handlers forward the wait options and cancellation signal', async () => {
+      const evalServerRuntime = jest.fn(async () => ({ content: [] }));
+      const evalClientRuntime = jest.fn(async () => ({ content: [] }));
+      const fakeTools = { evalServerRuntime, evalClientRuntime } as unknown as RobloxStudioTools;
+      const wait = { wait_until: 'workspace:GetAttribute("Ready")', timeout_s: 12, poll_ms: 100 };
+
+      const { signal } = new AbortController();
+
+      await TOOL_HANDLERS.eval_server_runtime(fakeTools, { instance_id: 'place:test', operation_id: 'op-1', ...wait }, { signal });
+      await TOOL_HANDLERS.eval_client_runtime(fakeTools, { code: 'return 1', target: 'client-2', ...wait }, { signal });
+
+      expect(evalServerRuntime).toHaveBeenLastCalledWith(undefined, 'place:test', 'op-1', wait, signal);
+      expect(evalClientRuntime).toHaveBeenLastCalledWith('return 1', 'client-2', undefined, undefined, wait, signal);
+    });
+
+    test('capture_screenshot handler forwards the sequence options', async () => {
+      const captureScreenshot = jest.fn(async () => ({ content: [] }));
+      const fakeTools = { captureScreenshot } as unknown as RobloxStudioTools;
+
+      await TOOL_HANDLERS.capture_screenshot(fakeTools, { frames: 4, interval_ms: 250, grid: true });
+
+      expect(captureScreenshot).toHaveBeenLastCalledWith(undefined, undefined, undefined, {
+        frames: 4, interval_ms: 250, grid: true,
       });
-      expect(multiplayerPlaytest).toHaveBeenLastCalledWith('start', 2, undefined, undefined, undefined, 5, 'place:test');
     });
 
     test('selection handler forwards the lifecycle action and options together', async () => {
@@ -500,6 +598,35 @@ describe('HTTP Server', () => {
       });
       expect(bridge.getInstances()).toEqual([]);
 
+      // Retries refresh one entry instead of growing the list.
+      await request(versionedApp).post('/ready').send({ ...READY_BODY, pluginVersion: '1.9.0' }).expect(426);
+      const rejectedHealth = await request(versionedApp).get('/health').expect(200);
+      expect(rejectedHealth.body.pluginConnected).toBe(false);
+      expect(rejectedHealth.body.versionRejections).toEqual([
+        expect.objectContaining({
+          instanceId: READY_BODY.instanceId,
+          role: READY_BODY.role,
+          placeName: READY_BODY.placeName,
+          pluginVersion: '1.9.0',
+          pluginVariant: READY_BODY.pluginVariant,
+          serverVersion: '2.0.0',
+          rejectedAt: expect.any(Number),
+          hint: expect.stringMatching(/^Studio plugin v1\.9\.0 ≠ server v2\.0\.0; restart the MCP server that owns port \d+/),
+        }),
+      ]);
+      expect(rejectedHealth.body.versionRejections[0]).not.toHaveProperty('peerId');
+      const topology = await request(versionedApp).get('/topology').expect(200);
+      expect(topology.body.versionRejections).toHaveLength(1);
+      const connected = JSON.parse((await tools.getConnectedInstances()).content[0].text);
+      expect(connected.rejectedInstances).toEqual([
+        expect.objectContaining({
+          instanceId: READY_BODY.instanceId,
+          pluginVersion: '1.9.0',
+          serverVersion: '2.0.0',
+          hint: expect.stringContaining('restart the MCP server that owns port'),
+        }),
+      ]);
+
       await request(versionedApp).post('/ready').send({
         ...READY_BODY,
         pluginVersion: '2.0.0',
@@ -514,7 +641,8 @@ describe('HTTP Server', () => {
         pluginVariant: 'main',
         serverVersion: '2.0.0',
       });
-      expect(health.body).not.toHaveProperty('versionMismatch');
+      expect(health.body.versionRejections).toEqual([]);
+      expect(JSON.parse((await tools.getConnectedInstances()).content[0].text)).not.toHaveProperty('rejectedInstances');
     });
 
     test('rejects /ready when the server has no version contract', async () => {

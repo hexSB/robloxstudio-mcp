@@ -7,10 +7,13 @@ import {
   type McpRequestContext,
   type ToolAnnotations,
 } from '@modelcontextprotocol/server';
-import { MultiplayerGroupInUseError, RequestFailure, RoutingFailure } from './bridge-service.js';
+import { agentResults } from './agent-results.js';
+import { MultiplayerGroupInUseError, RequestFailure, RoutingFailure, StudioOperationError } from './bridge-service.js';
 import { registerResourceHandlers } from './mcp-compat.js';
+import { OpenCloudOperationError } from './opencloud-client.js';
 import { StudioLaunchPreDispatchError } from './studio-instance-manager.js';
 import type { RobloxStudioTools } from './tools/index.js';
+import { ReferenceUploadError } from './tools/reference-uploads.js';
 import type { ToolDefinition } from './tools/definitions.js';
 
 export type ProtocolEra = McpRequestContext['era'];
@@ -36,6 +39,8 @@ export interface McpRuntimeOptions {
   ) => Promise<unknown>;
   allowedTools?: ReadonlySet<string>;
   era: ProtocolEra;
+  compact?: boolean;
+  deferTools?: boolean;
 }
 
 type ResultContent =
@@ -64,11 +69,24 @@ const INTERNAL_ENVELOPE_KEYS: Record<string, true> = {
 };
 
 const TEXT_RESULT_TOOLS = new Set(['get_roblox_docs']);
+
+// These cover the edit / play / inspect loop without a discovery round trip.
+// This is a presentation choice, NOT an allowlist: filter by edition first.
+const COMMON_TOOLS = new Set([
+  'get_connected_instances', 'get_place_info', 'get_request_status',
+  'search_objects', 'get_project_structure', 'get_instance_properties', 'get_attributes',
+  'grep_scripts', 'get_script_source', 'set_script_source', 'edit_script_lines',
+  'insert_script_lines', 'delete_script_lines', 'set_properties', 'selection',
+  'execute_luau', 'solo_playtest', 'eval_server_runtime', 'eval_client_runtime',
+  'get_runtime_logs', 'capture_screenshot', 'get_roblox_docs',
+]);
+
 // These remain in the inspector catalog because they do not mutate the
 // DataModel, but they can write caller-selected files on the MCP host.
 const SIDE_EFFECTING_READ_TOOLS = new Set([
   'capture_micro_profiler',
   'capture_script_profiler',
+  'capture_video',
   'export_rbxm',
   'selection',
 ]);
@@ -100,6 +118,7 @@ const OPEN_WORLD_TOOLS = new Set([
   'get_asset_thumbnail',
   'get_roblox_docs',
   'insert_asset',
+  'manage_experience',
   'manage_monetization',
   'preview_asset',
   'search_assets',
@@ -144,21 +163,20 @@ function parseJsonObject(text: string): Record<string, unknown> | undefined {
 
 /**
  * Converts the historic JSON-in-text result shape into the lean 2026 MCP shape.
- * Modern clients receive JSON once in structuredContent; legacy clients keep the
- * text projection required by older SDKs. Human-readable text and media survive.
+ * Modern clients receive JSON once in structuredContent (the MCP handler adds it
+ * back as text on failures; see withErrorText); legacy clients keep the text
+ * projection required by older SDKs. Human-readable text and media survive.
  */
-export function normalizeToolResult(raw: unknown, era: ProtocolEra): CallToolResult {
+export function normalizeToolResult(raw: unknown, era: ProtocolEra, compactTool?: string): CallToolResult {
   const result = (raw && typeof raw === 'object' ? raw : {}) as ToolResultLike;
   const originalContent = Array.isArray(result.content) ? result.content : [];
-  let structured = asStructuredObject(result.structuredContent);
-  const jsonTextIndex = originalContent.findIndex((block) =>
-    block.type === 'text' && typeof block.text === 'string' && !!parseJsonObject(block.text));
-
-  if (!structured) {
-    if (jsonTextIndex >= 0) {
-      structured = parseJsonObject((originalContent[jsonTextIndex] as { type: 'text'; text: string }).text);
-    }
-  }
+  let parsed: Record<string, unknown> | undefined;
+  const jsonTextIndex = originalContent.findIndex((block) => {
+    if (block.type !== 'text' || typeof block.text !== 'string') return false;
+    parsed = parseJsonObject(block.text);
+    return parsed !== undefined;
+  });
+  const structured = asStructuredObject(result.structuredContent) ?? parsed;
 
   if (!structured) {
     return {
@@ -173,6 +191,11 @@ export function normalizeToolResult(raw: unknown, era: ProtocolEra): CallToolRes
     || structured.success === false
     || (typeof structured.error === 'string' && structured.error.length > 0);
 
+  if (compactTool && !isError && originalContent.length === (jsonTextIndex < 0 ? 0 : 1)) {
+    const projected = agentResults.get(compactTool)?.safeParse(structured);
+    if (projected?.success) return { content: [{ type: 'text', text: projected.data }] };
+  }
+
   const content = era === 'modern'
     ? originalContent.filter((_, index) => index !== jsonTextIndex)
     : [
@@ -184,6 +207,19 @@ export function normalizeToolResult(raw: unknown, era: ProtocolEra): CallToolRes
     content: content as CallToolResult['content'],
     structuredContent: structured,
     ...(isError ? { isError: true } : {}),
+  };
+}
+
+// Clients such as Claude Code show a failed call's text content and ignore its
+// structuredContent, so an error with no text block reaches the user as
+// "Unknown error". Keep the error JSON as text on MCP failures.
+function withErrorText(result: CallToolResult): CallToolResult {
+  if (!result.isError || !result.structuredContent || result.content.some((block) => block.type === 'text')) {
+    return result;
+  }
+  return {
+    ...result,
+    content: [{ type: 'text', text: JSON.stringify(result.structuredContent) }, ...result.content],
   };
 }
 
@@ -217,6 +253,20 @@ export function publicToolErrorBody(name: string, error: unknown): Record<string
   if (error instanceof RoutingFailure) return publicRoutingError(error);
   if (error instanceof RequestFailure) {
     return { error: error.code, message: error.message.slice(0, 500), ...error.details };
+  }
+  if (error instanceof StudioOperationError) {
+    return { error: error.code, message: error.message.slice(0, 500), ...error.details };
+  }
+  if (error instanceof OpenCloudOperationError) {
+    return {
+      error: 'asset_upload_failed',
+      message: error.providerMessage.slice(0, 500),
+      ...(error.providerCode !== undefined ? { provider_code: error.providerCode } : {}),
+      operation_path: error.operationPath,
+    };
+  }
+  if (error instanceof ReferenceUploadError) {
+    return { error: error.code, message: error.message.slice(0, 500) };
   }
 
   console.error(`[tool:${name}]`, error);
@@ -282,23 +332,22 @@ export function serverInstructions(definitions: readonly ToolDefinition[]): stri
 
   if (has('get_connected_instances')) {
     instructions.push(
-      "When more than one Studio process scope is connected, call get_connected_instances and pass either a top-level instance id or a multiplayer group's role-suffixed instance id as instance_id.",
+      'For multiple Studios, use get_connected_instances and pass instance_id. A role-suffixed multiplayer ID selects that peer; avoid conflicting targets.',
     );
   }
   if (has('get_request_status', 'execute_luau', 'set_properties')) {
     instructions.push(
-      'Supply a unique operation_id to execute_luau or set_properties when retry safety matters. After a timeout, query get_request_status with that ID before retrying. Identical arguments reuse a retained outcome; changed arguments are rejected. Recovery and deduplication are bounded to the current server session and five-minute retention window; result payloads may be evicted earlier. Unknown status does not mean unexecuted, and cancellation cannot roll back mutations.',
-      'Request stages are queued, dispatched, executing (plugin handler entered), and response_delivery (handler returned or admission rejected). executionOutcome is separate from waiter state and delivery outcome; handler observations do not prove user Luau instructions ran. A waiter timeout is not an execution deadline or rollback. Neither missing progress nor connection loss proves completion.',
+      'For retryable writes use a unique operation_id. On timeout check get_request_status with that ID and wait_ms before retrying. Only identical arguments deduplicate, within this server session for five minutes; payloads may expire sooner. Unknown status, handler progress and delivery do not prove execution or nonexecution. Check executionOutcome. Timeout or cancellation never rolls back a write.',
     );
   }
   if (has('search_objects', 'get_project_structure', 'grep_scripts', 'execute_luau')) {
     instructions.push(
-      'Use search_objects, get_project_structure, or grep_scripts for standard discovery. Use execute_luau for custom traversal or bulk edits.',
+      'Discover with search_objects, get_project_structure or grep_scripts. Use execute_luau for custom traversal or bulk edits.',
     );
   }
-  if (has('set_script_source', 'edit_script_lines', 'insert_script_lines', 'delete_script_lines')) {
+  if (has('get_script_source', 'set_script_source', 'edit_script_lines')) {
     instructions.push(
-      'Use set_script_source only for whole-script replacement. Use edit_script_lines, insert_script_lines, or delete_script_lines for focused changes.',
+      'Pass the get_script_source revision as expected_revision on writes to reject stale or repeated edits. Batch replacements in edit_script_lines; reserve set_script_source for whole scripts.',
     );
   }
   if (has('solo_playtest', 'multiplayer_playtest', 'get_runtime_logs')) {
@@ -306,11 +355,22 @@ export function serverInstructions(definitions: readonly ToolDefinition[]): stri
       'Start solo_playtest or multiplayer_playtest before targeting a live server or client. Read runtime output with get_runtime_logs.',
     );
   }
+  if (has('eval_server_runtime', 'eval_client_runtime')) {
+    instructions.push('Pass wait_until to eval_server_runtime or eval_client_runtime instead of sleeping until game state changes.');
+  }
+  if (has('get_request_status', 'solo_playtest')) {
+    instructions.push(
+      'For state=pending collect requestId with get_request_status; never repeat the call.',
+    );
+  }
   if (has('search_assets', 'preview_asset', 'insert_asset')) {
     instructions.push('Search and preview untrusted Creator Store assets before inserting them.');
   }
   if (has('capture_screenshot', 'simulate_mouse_input')) {
     instructions.push('Capture a screenshot before sending mouse input so its pixel coordinates match the viewport.');
+  }
+  if (has('capture_video', 'capture_screenshot')) {
+    instructions.push('For motion use capture_video or a capture_screenshot contact sheet (frames with grid).');
   }
   if (has('selection', 'capture_screenshot')) {
     instructions.push(
@@ -329,23 +389,29 @@ export function createToolServer(options: McpRuntimeOptions): McpServer {
   const definitions = options.config.tools.filter(
     (definition) => !options.allowedTools || options.allowedTools.has(definition.name),
   );
+  const deferred = new Map(definitions
+    .filter(d => options.deferTools && !COMMON_TOOLS.has(d.name))
+    .map(d => [d.name, d]));
   const server = new McpServer({
     name: options.config.name,
     version: options.config.version,
   }, {
-    instructions: serverInstructions(definitions),
+    instructions: serverInstructions(definitions) + (deferred.size
+      ? ' For specialized tools, call load_tool with a listed name, then call the newly available tool.'
+      : ''),
   });
   registerResourceHandlers(server);
 
-  for (const definition of definitions) {
+  function register(definition: ToolDefinition) {
     const publicDefinition = publicToolDefinition(definition);
+    const compactTool = options.compact && agentResults.has(definition.name) ? definition.name : undefined;
 
     server.registerTool(
       definition.name,
       {
         description: publicDefinition.description,
         inputSchema: fromJsonSchema<Record<string, unknown>>(publicDefinition.inputSchema),
-        ...(publicDefinition.outputSchema
+        ...(publicDefinition.outputSchema && !compactTool
           ? { outputSchema: fromJsonSchema<Record<string, unknown>>(publicDefinition.outputSchema as Record<string, unknown>) }
           : {}),
         annotations: publicDefinition.annotations,
@@ -358,21 +424,47 @@ export function createToolServer(options: McpRuntimeOptions): McpServer {
             args as Record<string, unknown>,
             { signal: context.mcpReq.signal },
           );
-          return normalizeToolResult(raw, options.era);
+          return withErrorText(normalizeToolResult(raw, options.era, compactTool));
         } catch (error) {
-          return normalizeToolResult({
+          return withErrorText(normalizeToolResult({
             content: [{ type: 'text', text: JSON.stringify(publicToolErrorBody(definition.name, error)) }],
             isError: true,
-          }, options.era);
+          }, options.era));
         }
       },
     );
   }
 
+  for (const definition of definitions) {
+    if (!deferred.has(definition.name)) register(definition);
+  }
+  if (deferred.size) {
+    // Register the real tool (including its own annotations and validation)
+    // on this connection. Never dispatch a write through a read-only loader.
+    const loaded = new Set<string>();
+    server.registerTool('load_tool', {
+      description: 'Use to add a specialized tool to this session without running it.',
+      inputSchema: fromJsonSchema<{ name: string }>({
+        type: 'object', additionalProperties: false, required: ['name'],
+        properties: { name: { type: 'string', enum: [...deferred.keys()], description: 'Tool to expose.' } },
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    }, async ({ name }) => {
+      const definition = deferred.get(name);
+      if (!definition) return { isError: true, content: [{ type: 'text', text: 'Unknown or unavailable tool.' }] };
+      if (!loaded.has(name)) {
+        register(definition);
+        loaded.add(name);
+      }
+      return { content: [{ type: 'text', text: `${name} available.` }] };
+    });
+  }
   return server;
 }
 
-export function createToolHttpHandler(options: Omit<McpRuntimeOptions, 'era'>): McpHttpHandler {
+// HTTP is stateless and shared with programmatic consumers. Tool activation
+// requires a connection that persists across requests.
+export function createToolHttpHandler(options: Omit<McpRuntimeOptions, 'era' | 'deferTools' | 'compact'>): McpHttpHandler {
   return createMcpHandler(
     (context) => createToolServer({ ...options, era: context.era }),
     {
