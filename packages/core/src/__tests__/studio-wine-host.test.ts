@@ -3,15 +3,21 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { randomUUID } from 'crypto';
 import * as os from 'os';
 import * as path from 'path';
+import { BridgeService } from '../bridge-service.js';
 import {
   listStudioProcesses,
   observeStudioProcesses,
   resolveStudioExe,
   StudioInstanceManager,
 } from '../studio-instance-manager.js';
+import { RobloxStudioTools } from '../tools/index.js';
 import * as studioPlatform from '../studio-platform.js';
 import { fileTimeToUnixMs } from '../studio-sign-in.js';
-import { defaultManagedInstanceRegistryDir, ManagedInstanceRegistry } from '../managed-instance-registry.js';
+import {
+  defaultManagedInstanceRegistryDir,
+  ManagedInstanceRegistry,
+  type ManagedInstanceRegistryRecord,
+} from '../managed-instance-registry.js';
 import {
   isWineStudioCommand,
   killOrphanedWineLaunchGate,
@@ -38,6 +44,18 @@ const NATIVE_LINUX_KERNEL = 'Linux version 6.8.0-generic';
 function statLine(pid: number, comm: string, state: string, startTicks: number): string {
   // Fields 4-21 precede starttime (field 22).
   return `${pid} (${comm}) ${state} 1 ${pid} ${pid} 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 ${startTicks} 1000 100\n`;
+}
+
+// Answers the credential lock helper's protocol in place of Wine running it,
+// recording each hold with the prefix it was asked to use.
+function credentialLockEmulation(lockLog: string): string {
+  return [
+    'if [ "${1##*/}" = studio-credential-lock.exe ]; then',
+    `  printf 'held %s\\n' "$WINEPREFIX" >> ${JSON.stringify(lockLog)}`,
+    "  echo held; read -r _",
+    `  echo released >> ${JSON.stringify(lockLog)}; echo released; exit 0`,
+    'fi',
+  ].join('\n');
 }
 
 function hasExited(pid: number): boolean {
@@ -278,6 +296,7 @@ describe('Wine Studio launcher', () => {
     const launcher = path.join(fixture, 'launcher.sh');
     writeFileSync(launcher, [
       '#!/usr/bin/env bash',
+      credentialLockEmulation(path.join(fixture, 'credential-locks')),
       `{ printf '%s\\n' "$@"; printf 'WINEPREFIX=%s\\n' "$WINEPREFIX"; } > ${JSON.stringify(argsFile)}`,
       body,
       '',
@@ -416,6 +435,97 @@ describe('Wine Studio launcher', () => {
   });
 });
 
+describe('Wine Studio stops hold Studio sign-in locks', () => {
+  let fixture: string;
+  let lockLog: string;
+
+  // Emulates the helper and records whether the Studio stand-in was alive when
+  // the locks were taken and when they were released.
+  function lockLauncher(): string {
+    const launcher = path.join(fixture, 'lock-launcher.sh');
+    writeFileSync(launcher, [
+      '#!/usr/bin/env bash',
+      'alive() { if kill -0 "$RSMCP_TEST_STUDIO_PID" 2>/dev/null; then echo alive; else echo gone; fi; }',
+      `echo "held $WINEPREFIX $(alive)" >> ${JSON.stringify(lockLog)}`,
+      'echo held; read -r _',
+      `echo "released $(alive)" >> ${JSON.stringify(lockLog)}`,
+      'echo released',
+      '',
+    ].join('\n'));
+    chmodSync(launcher, 0o755);
+    return launcher;
+  }
+
+  beforeEach(() => {
+    fixture = mkdtempSync(path.join(os.tmpdir(), 'rsmcp-wine-locks-'));
+    lockLog = path.join(fixture, 'locks');
+  });
+
+  afterEach(() => {
+    delete process.env.RSMCP_TEST_STUDIO_PID;
+    rmSync(fixture, { recursive: true, force: true });
+  });
+
+  linuxTest('takes the locks in the Studio prefix before stopping and releases them after it exited', async () => {
+    const prefix = path.join(fixture, 'prefix');
+    const child = spawn('sleep', ['30'], { stdio: 'ignore', env: { ...process.env, WINEPREFIX: prefix } });
+    const exited = new Promise((resolve) => child.once('exit', resolve));
+    try {
+      const pid = child.pid!;
+      process.env.RSMCP_TEST_STUDIO_PID = String(pid);
+      await stopWineStudio(pid, readWineProcessStartTime(pid)!, 5000, undefined, { launcher: lockLauncher() });
+      await exited;
+      expect(readFileSync(lockLog, 'utf8')).toBe(`held ${prefix} alive\nreleased gone\n`);
+    } finally {
+      child.kill('SIGKILL');
+    }
+  });
+
+  linuxTest('a requested stop still stops Studio when the locks cannot be taken', async () => {
+    const child = spawn('sleep', ['30'], { stdio: 'ignore' });
+    const exited = new Promise((resolve) => child.once('exit', resolve));
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const pid = child.pid!;
+      await stopWineStudio(pid, readWineProcessStartTime(pid)!, 2000, undefined, { launcher: '/bin/false' });
+      await exited;
+      expect(errors).toHaveBeenCalledWith(expect.stringMatching(/Could not take Studio's sign-in locks.*stopping anyway/u));
+    } finally {
+      errors.mockRestore();
+      child.kill('SIGKILL');
+    }
+  });
+
+  linuxTest('aborting a started launch holds the locks; aborting a gated one does not need them', async () => {
+    const exe = path.join(fixture, 'RobloxStudioBeta.exe');
+    writeFileSync(exe, '');
+    const launcher = path.join(fixture, 'launcher.sh');
+    writeFileSync(launcher, [
+      '#!/usr/bin/env bash',
+      credentialLockEmulation(lockLog),
+      `exec -a "$1" ${JSON.stringify(process.execPath)} -e 'setTimeout(() => {}, 60000)'`,
+      '',
+    ].join('\n'));
+    chmodSync(launcher, 0o755);
+    const env = { ...process.env, WINEPREFIX: path.join(fixture, 'prefix') };
+
+    const gated = await spawnWineStudio(launcher, exe, [], { cwd: fixture, env });
+    await gated.abort();
+    expect(hasExited(gated.pid)).toBe(true);
+    expect(existsSync(lockLog)).toBe(false);
+
+    const started = await spawnWineStudio(launcher, exe, [], { cwd: fixture, env });
+    try {
+      await started.authorize();
+      await started.abort();
+      expect(hasExited(started.pid)).toBe(true);
+      expect(readFileSync(lockLog, 'utf8')).toBe(`held ${path.join(fixture, 'prefix')}\nreleased\n`);
+    } finally {
+      if (!hasExited(started.pid)) process.kill(started.pid, 'SIGKILL');
+    }
+  });
+});
+
 describe('Wine host managed Studio lifecycle', () => {
   let fixture: string;
   let launcher: string;
@@ -447,6 +557,7 @@ describe('Wine host managed Studio lifecycle', () => {
     writeFileSync(placeFile, '');
     writeFileSync(launcher, [
       '#!/usr/bin/env bash',
+      credentialLockEmulation(path.join(fixture, 'credential-locks')),
       `{ printf '%s\\n' "$@"; printf 'WINEPREFIX=%s\\n' "$WINEPREFIX"; } > ${JSON.stringify(argsFile)}`,
       `exec -a "$1" ${JSON.stringify(process.execPath)} -e 'setTimeout(() => {}, 60000)'`,
       '',
@@ -525,7 +636,166 @@ describe('Wine host managed Studio lifecycle', () => {
 
     await expect(studio.closeByLaunchId(record.recordId!)).resolves.toMatchObject({ status: 'closed' });
     await waitUntil(() => hasExited(pid));
+    // The close held Studio's sign-in locks in the prefix the running Studio uses.
+    expect(readFileSync(path.join(fixture, 'credential-locks'), 'utf8')).toBe(
+      `held ${path.join(fixture, 'prefix')}\nreleased\n`,
+    );
     await expect(studio.closeByLaunchId(record.recordId!)).resolves.toMatchObject({ status: 'already_closed' });
+  });
+
+  // The broker's coordinator refreshes its records every 5 s from Studio
+  // enumeration, which lists only RobloxStudioBeta.exe processes. Until
+  // authorization execs Studio in it, a launch is a gate shell that enumeration
+  // cannot see, so a refresh in that window must not record it as not running.
+  // list() runs the same snapshot, sweep and refresh as a coordinator tick.
+  linuxTest('a refresh while the launch is gated leaves it running, and authorization reports it running', async () => {
+    const studio = manager();
+    const tools = new RobloxStudioTools(new BridgeService());
+    Object.defineProperty(tools, 'instanceManager', { value: studio });
+    const result = async (request: Record<string, unknown>) =>
+      JSON.parse((await tools.manageInstance(request)).content[0].text) as Record<string, unknown>;
+
+    const launched = await result({
+      action: 'launch',
+      source: 'local_file',
+      local_place_file: placeFile,
+      studio_executable: exe,
+      require_process_identity: true,
+    });
+    const launchId = launched.launch_id as string;
+    expect(launched).toMatchObject({ process_authorized: false, process_running: true });
+    expect(procState(launched.pid as number)).toBe('T');
+
+    await studio.list();
+    const observedWhileGated = studio.peekByLaunchId(launchId);
+    expect(observedWhileGated).toBeDefined();
+    const statusWhileGated = observedWhileGated!.processObservationStatus;
+
+    await expect(result({ action: 'authorize', launch_id: launchId })).resolves.toMatchObject({
+      launch_id: launchId,
+      pid: launched.pid,
+      process_started_at_file_time: launched.process_started_at_file_time,
+      process_authorized: true,
+      process_running: true,
+    });
+    expect(statusWhileGated).toBe('running');
+    await expect(result({ action: 'complete', launch_id: launchId })).resolves.toMatchObject({
+      process_ownership_released: true,
+      process_running: true,
+    });
+  });
+
+  // Wine can take many seconds to exec Studio after the gate is resumed. Misses
+  // recorded meanwhile would confirm an exit and abort the launch mid-start.
+  linuxTest('refreshes during a slow Studio start do not abort the launch being authorized', async () => {
+    // The launcher holds the resumed gate, as a starting Wine does, until the
+    // test releases it.
+    const startStudio = path.join(fixture, 'start-studio');
+    const slowLauncher = path.join(fixture, 'slow-launcher.sh');
+    writeFileSync(slowLauncher, [
+      '#!/usr/bin/env bash',
+      `until [ -e ${JSON.stringify(startStudio)} ]; do sleep 0.05; done`,
+      `exec -a "$1" ${JSON.stringify(process.execPath)} -e 'setTimeout(() => {}, 60000)'`,
+      '',
+    ].join('\n'));
+    chmodSync(slowLauncher, 0o755);
+    useCapabilities(studioPlatform.detectStudioPlatform({
+      platform: 'linux',
+      kernelVersion: NATIVE_LINUX_KERNEL,
+      wineLauncher: slowLauncher,
+      wineLauncherExecutable: true,
+    }));
+    // No grace period: two misses alone confirm an exit.
+    const studio = new StudioInstanceManager({
+      registryDir: path.join(fixture, 'registry'),
+      processAdapter: { currentBootId: () => 'wine-boot' },
+      confirmedExitGraceMs: 0,
+    });
+    managers.push(studio);
+
+    const record = await studio.launch({
+      source: 'local_file',
+      localPlaceFile: placeFile,
+      studioExecutable: exe,
+      requireProcessIdentity: true,
+    });
+    const authorizing = studio.authorizeByLaunchId(record.recordId!);
+    await studio.list();
+    await studio.list();
+    writeFileSync(startStudio, '');
+
+    await expect(authorizing).resolves.toMatchObject({
+      processAuthorizationState: 'authorized',
+      processObservationStatus: 'running',
+      consecutiveConfirmedMisses: 0,
+    });
+    expect(record.closedAt).toBeUndefined();
+    expect(hasExited(record.nativeProcessId!)).toBe(false);
+    await studio.completeByLaunchId(record.recordId!);
+  });
+
+  // The launch attaches its exit listener only after persisting the record, so
+  // a gate that dies first never reports its exit. Refreshes must still see it.
+  linuxTest('a gate that dies before the exit listener is attached is recorded as exited', async () => {
+    let killedGate = false;
+    class KillGateOnFirstPersist extends ManagedInstanceRegistry {
+      override async upsert(record: ManagedInstanceRegistryRecord): Promise<void> {
+        if (!killedGate && record.processAuthorizationState === 'pending' && record.nativeProcessId) {
+          killedGate = true;
+          const pid = record.nativeProcessId;
+          process.kill(pid, 'SIGKILL');
+          // Reaped means Node has already emitted the child's exit event.
+          await waitUntil(() => hasExited(pid));
+        }
+        await super.upsert(record);
+      }
+    }
+    // No grace period: two misses alone confirm an exit.
+    const studio = new StudioInstanceManager({
+      registry: new KillGateOnFirstPersist(path.join(fixture, 'registry')),
+      processAdapter: { currentBootId: () => 'wine-boot' },
+      confirmedExitGraceMs: 0,
+    });
+    managers.push(studio);
+
+    const record = await studio.launch({
+      source: 'local_file',
+      localPlaceFile: placeFile,
+      studioExecutable: exe,
+      requireProcessIdentity: true,
+    });
+    expect(killedGate).toBe(true);
+    expect(record.closedAt).toBeUndefined();
+    await studio.list();
+    await studio.list();
+
+    expect(record).toMatchObject({
+      processObservationStatus: 'not_running',
+      failureReason: 'Studio process exited before the MCP plugin connected.',
+    });
+    expect(record.closedAt).toBeDefined();
+  });
+
+  linuxTest('a snapshot taken while the launch was gated does not override its authorization', async () => {
+    const studio = manager();
+    const record = await studio.launch({
+      source: 'local_file',
+      localPlaceFile: placeFile,
+      studioExecutable: exe,
+      requireProcessIdentity: true,
+    });
+    const gated = await observeStudioProcesses();
+    expect(gated.status === 'ok' && gated.processes.some((candidate) => candidate.Id === record.nativeProcessId)).toBe(false);
+
+    await studio.authorizeByLaunchId(record.recordId!);
+    await studio.refresh(record, gated);
+
+    expect(record).toMatchObject({
+      processAuthorizationState: 'authorized',
+      processObservationStatus: 'running',
+      consecutiveConfirmedMisses: 0,
+    });
+    await studio.completeByLaunchId(record.recordId!);
   });
 
   linuxTest('a later broker kills the launch gate of a broker that died before authorizing', async () => {

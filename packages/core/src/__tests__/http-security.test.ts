@@ -83,7 +83,8 @@ describe('HTTP security', () => {
 
     it.each(['/api/place-info', '/api/instance-properties', '/api/get-script-source',
       '/api/get-selection', '/api/set-selection', '/api/focus-viewport',
-      '/api/capture-begin', '/api/capture-read', '/api/get-runtime-logs'])(
+      '/api/capture-begin', '/api/capture-read', '/api/get-runtime-logs',
+      '/api/get-network-simulation-state', '/api/get-device-simulator-state'])(
       'forwards permitted Inspector endpoint %s', async (endpoint) => {
         const app = createHttpServer(tools, bridge, new Set(getReadOnlyTools().map(tool => tool.name)),
           undefined, { authToken: token });
@@ -96,7 +97,7 @@ describe('HTTP security', () => {
           expect(response.status).toBe(200);
           expect(response.body).toEqual({ response: result });
           expect(dispatch).toHaveBeenCalledWith(endpoint, { instancePath: 'game.Workspace' },
-            'studio-peer', 1000, expect.any(AbortSignal), 'read-operation');
+            'studio-peer', 1000, expect.any(AbortSignal), 'read-operation', undefined);
         } finally {
           dispatch.mockRestore();
           await app.cleanup();
@@ -119,7 +120,7 @@ describe('HTTP security', () => {
         expect(response.status).toBe(200);
         expect(response.body).toEqual({ response: capture });
         expect(dispatch).toHaveBeenCalledWith('/api/capture-studio', { encoding: 'png' },
-          'studio-peer', 1000, expect.any(AbortSignal), 'capture-operation');
+          'studio-peer', 1000, expect.any(AbortSignal), 'capture-operation', undefined);
       } finally {
         dispatch.mockRestore();
         await app.cleanup();

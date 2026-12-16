@@ -3,7 +3,7 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { createConnection } from 'node:net';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { mkdtemp } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -29,6 +29,7 @@ import {
   assertStudioTestProfile,
   createIsolatedStudioDirectory,
 } from '../scripts/studio-lifecycle.mjs';
+import { RELEASE_ARTIFACTS_DIRECTORY, RELEASE_OUTPUT_ENV } from '../scripts/release-record.mjs';
 
 const VARIANTS = {
   main: {
@@ -385,9 +386,20 @@ async function packLocal(def, tmpRoot) {
     timeoutMs: 120000,
   });
   const tarball = packTarballPath(result.stdout, packDir);
+  exportReleaseArtifact(tarball);
   const packageDir = await extractTarball(tarball, path.join(tmpRoot, `${def.variant}-local-extract`));
   linkLocalDependencies(packageDir);
   return artifactFromPackage(def, 'local-pack', packageDir);
+}
+
+// Release runs record the exact tarballs installed and tested here so
+// publish.mjs can publish those bytes instead of a rebuild.
+export function exportReleaseArtifact(tarball, env = process.env) {
+  const outputDirectory = env[RELEASE_OUTPUT_ENV];
+  if (!outputDirectory) return;
+  const destination = path.join(outputDirectory, RELEASE_ARTIFACTS_DIRECTORY);
+  mkdirSync(destination, { recursive: true });
+  copyFileSync(tarball, path.join(destination, path.basename(tarball)));
 }
 
 function linkLocalDependencies(packageDir) {
@@ -722,10 +734,14 @@ async function runMatchingCase(artifact, managerArtifact, pluginsDir) {
   let fatalCloseError;
   let matchingBodyError;
   try {
+    // Only the server that owns the Studio port installs the plugin, so the
+    // edition under test starts first. The inspector has no manage_instance;
+    // a main manager started afterwards forwards to it and launches Studio.
+    client = await startClient(`${artifact.variant}-match`, artifact, { autoInstall: true });
+    assert(client.isPrimary(), `${artifact.variant} session owns the Studio port`);
     managerClient = artifact.variant === 'main'
       ? undefined
       : await startManagerForArtifact(`${artifact.variant}-match-manager`, managerArtifact);
-    client = await startClient(`${artifact.variant}-match`, artifact, { autoInstall: true });
     const launcher = managerClient ?? client;
 
     const installed = path.join(pluginsDir, artifact.asset);
@@ -787,10 +803,10 @@ async function runMismatchCase(artifact, managerArtifact, pluginsDir) {
   let fatalMismatchCloseError;
   let mismatchBodyError;
   try {
+    mismatchClient = await startClient(`${artifact.variant}-mismatch`, artifact, { autoInstall: false });
     mismatchManager = artifact.variant === 'main'
       ? undefined
       : await startManagerForArtifact(`${artifact.variant}-mismatch-manager`, managerArtifact);
-    mismatchClient = await startClient(`${artifact.variant}-mismatch`, artifact, { autoInstall: false });
     const mismatchLauncher = mismatchManager ?? mismatchClient;
 
     mismatchInstanceId = await launchManagedPlace(mismatchLauncher, { waitForConnection: false });
@@ -846,10 +862,11 @@ async function runMismatchCase(artifact, managerArtifact, pluginsDir) {
   let fatalRepairCloseError;
   let repairBodyError;
   try {
+    repairClient = await startClient(`${artifact.variant}-repair`, artifact, { autoInstall: true });
+    assert(repairClient.isPrimary(), `${artifact.variant} repair session owns the Studio port`);
     repairManager = artifact.variant === 'main'
       ? undefined
       : await startManagerForArtifact(`${artifact.variant}-repair-manager`, managerArtifact);
-    repairClient = await startClient(`${artifact.variant}-repair`, artifact, { autoInstall: true });
     const repairLauncher = repairManager ?? repairClient;
 
     assert(

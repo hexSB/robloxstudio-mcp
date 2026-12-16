@@ -1,9 +1,12 @@
 import { readRbxmInput } from '../rbxm-input.js';
 import { StudioHttpClient } from './studio-client.js';
-import { BridgeService, RoutingFailure } from '../bridge-service.js';
-import type { PublicStudioPeer } from '../bridge-service.js';
+import { BridgeService, isValidOperationId, MAX_OPERATION_ID_LENGTH, MAX_OPERATION_WAIT_MS, MultiplayerGroupInUseError, RequestFailure, RoutingFailure, StudioOperationError } from '../bridge-service.js';
+import type { PublicStudioPeer, RequestStatus, StudioPeer } from '../bridge-service.js';
 import {
+  openCloudAssetUploadLimitBytes,
   OpenCloudClient,
+  OpenCloudOperationError,
+  type AssetOperationResponse,
   type AssetSearchParams,
   type CreatorStoreSearchCategory,
 } from '../opencloud-client.js';
@@ -14,6 +17,7 @@ import {
   parseStudioWorkingDirectory,
   StudioInstanceManager,
   type ManagedStudioInstance,
+  type PlaytestProcessListing,
   type StudioLaunchSource,
 } from '../studio-instance-manager.js';
 import {
@@ -23,22 +27,77 @@ import {
 } from '../image-decode.js';
 import { DOC_CATEGORIES, getRobloxDoc, isDocCategory } from '../roblox-docs.js';
 import { findBuiltInStudioSkill, loadBuiltInStudioSkills } from '../studio-skills.js';
+import { runManageExperience } from './experience.js';
 import { runManageMonetization } from './monetization.js';
+import { describePlaytestStartFailure } from './playtest-start-errors.js';
+import { SCRIPT_CLASS_FILTERS } from './definitions.js';
 import { rgbaToJpeg } from '../jpeg-encoder.js';
 import { rgbaToPng } from '../png-encoder.js';
+import { pathNotice } from '../path-notice.js';
+import { readRegularFileWithinLimitAsync } from '../local-file.js';
 import {
   captureStudioWindow,
   cropToViewport,
   findViewportRect,
   hostCaptureUnsupportedReason,
   isHostCaptureDisabled,
+  isHostCapturePreferred,
   isHostCaptureSupported,
+  isNativeLinuxHost,
   isUniformFrame,
+  linuxHostCaptureUnavailableReason,
+  locateViewportInFrame,
   prepareHostWindowCapture,
+  saveViewportMarkerFrame,
 } from '../host-capture.js';
-import type { HostCaptureResult, HostWindowIdentity, ViewportRect } from '../host-capture.js';
+import type { HostCaptureOptions, HostCaptureResult, HostWindowIdentity, ViewportMarkerHint, ViewportRect } from '../host-capture.js';
+import { composeContactSheet, type ContactSheet } from '../contact-sheet.js';
+import {
+  createFfmpegVideoBackend,
+  defaultVideoPath,
+  ffmpegCommand,
+  pruneDefaultVideos,
+  videoRecordingUnsupportedReason,
+} from '../video-recorder.js';
+import type { CaptureSource, MediaInfo, VideoRecorderBackend, VideoRecordingExit, VideoRecordingProcess } from '../video-recorder.js';
+import { analyzeMicroProfilerCapture } from '../micro-profiler/analysis.js';
+import {
+  CaptureTransferError,
+  CLIENT_CHUNK_BYTES,
+  idleAsLongAsRead,
+  isMicroProfilerAction,
+  MICRO_PROFILER_ACTIONS,
+  MICRO_PROFILER_DEFAULT_DURATION_MS,
+  MICRO_PROFILER_MAX_DURATION_MS,
+  MICRO_PROFILER_MIN_DURATION_MS,
+  MICRO_PROFILER_REQUEST_MARGIN_MS,
+  microProfilerAnalysisOptions,
+  parseCaptureTransfer,
+  pullCapture,
+  readWindowSidecar,
+  resolveCapturePath,
+  SERVER_CHUNK_BYTES,
+  windowFromRecording,
+  writeCaptureFile,
+  writeWindowSidecar,
+} from '../micro-profiler/capture.js';
+import type { PaceCaptureChunk } from '../micro-profiler/capture.js';
+import { createHash, randomUUID } from 'crypto';
+import { ReferenceUploadError, ReferenceUploads } from './reference-uploads.js';
+import { publicToolErrorBody } from '../mcp-runtime.js';
+import type { ReferenceUploadAttempt, ReferenceUploadCheckpoint, ReferenceUploadProgress, ReferenceUploadView } from './reference-uploads.js';
 import * as fs from 'fs';
 import * as path from 'path';
+
+/** One exact replacement for edit_script_lines; startLine anchors old_string to a line start. */
+export interface ScriptEdit {
+  oldString: string;
+  newString: string;
+  startLine?: number;
+}
+
+export const MAX_SCRIPT_EDITS = 100;
+const PLUGIN_CONNECTION_TIMEOUT_REASON = 'Studio launched, but the MCP plugin did not connect before timeout.';
 
 type RawImageCaptureResponse = {
   success?: boolean;
@@ -50,6 +109,8 @@ type RawImageCaptureResponse = {
   height?: number;
   nativeWidth?: number;
   nativeHeight?: number;
+  screenWidth?: number;
+  screenHeight?: number;
   data?: string;
   instancePath?: string;
   instanceName?: string;
@@ -75,14 +136,37 @@ type ViewportMarkerResponse = {
   viewportWidth?: number;
   viewportHeight?: number;
   markerSize?: number;
+  markerLayout?: string;
 };
 
 type HostViewportCaptureResult =
   | { success: true; response: RawImageCaptureResponse }
   | { success: false; error: string };
 
+// One viewport frame before encoding; hostNote explains how it was captured.
+type RawViewportCaptureOk = {
+  success: true;
+  response: RawImageCaptureResponse;
+  hostNote: string;
+  studioFastPathUnavailable?: string;
+  // Set when a Device Simulator capture was resampled to the full device screen.
+  deviceScreen?: { width: number; height: number };
+};
+type RawViewportCapture = RawViewportCaptureOk | { success: false; error: string; studioFastPathUnavailable?: string };
+
+// `atMs` is when the frame was taken, relative to the first frame.
+type ViewportFramesCapture =
+  | { success: true; frames: Array<{ capture: RawViewportCaptureOk; atMs: number }> }
+  | { success: false; error: string; studioFastPathUnavailable?: string };
+
+export type ScreenshotSequenceOptions = { frames?: number; interval_ms?: number; grid?: boolean };
+
 // Injection seam so tests can stand in for the host OS helper.
-export type HostWindowCaptureFn = (titleHint?: string, expectedIdentity?: HostWindowIdentity) => Promise<HostCaptureResult>;
+export type HostWindowCaptureFn = (
+  titleHint?: string,
+  expectedIdentity?: HostWindowIdentity,
+  options?: HostCaptureOptions,
+) => Promise<HostCaptureResult>;
 
 function sameHostWindowIdentity(actual: HostWindowIdentity | undefined, expected: HostWindowIdentity): boolean {
   return actual?.windowId === expected.windowId && actual.processId === expected.processId
@@ -94,12 +178,60 @@ function sameHostWindowIdentity(actual: HostWindowIdentity | undefined, expected
 // panels of equal width), and re-locating the viewport costs one extra capture.
 const HOST_VIEWPORT_RECT_TTL_MS = 60_000;
 
+const VIDEO_ACTIONS = ['record', 'start', 'stop', 'storyboard'] as const;
+type VideoAction = typeof VIDEO_ACTIONS[number];
+const VIDEO_DEFAULT_DURATION_MS = 5_000;
+const VIDEO_MIN_DURATION_MS = 500;
+// action=record holds the tool call open; longer takes use start/stop.
+const VIDEO_MAX_DURATION_MS = 30_000;
+// action=start stops itself after this, so a forgotten stop cannot fill the disk.
+const VIDEO_START_MAX_DURATION_MS = 300_000;
+const VIDEO_DEFAULT_FPS = 30;
+const VIDEO_MAX_FPS = 60;
+const VIDEO_DEFAULT_STORYBOARD_FRAMES = 9;
+const VIDEO_MAX_STORYBOARD_FRAMES = 25;
+// Wide enough for legible 3-across tiles, small enough for a vision model's input.
+const VIDEO_STORYBOARD_MAX_WIDTH = 1536;
+const VIDEO_START_GRACE_MS = 750;
+
+type ActiveVideoRecording = {
+  instanceId: string;
+  targetRole: string;
+  outputPath: string;
+  ffmpegPath: string;
+  encoder: string;
+  source: CaptureSource;
+  fps: number;
+  maxDurationMs: number;
+  storyboardFrames: number;
+  startedAt: number;
+  process: VideoRecordingProcess;
+  exit?: VideoRecordingExit;
+};
+
+type VideoViewportLocation =
+  | {
+    success: true; windowId: number; x11Session?: HostWindowIdentity['x11Session']; source: CaptureSource;
+    rect: ViewportRect; frameWidth: number; frameHeight: number;
+  }
+  | { success: false; error: string };
+
+function isVideoAction(value: unknown): value is VideoAction {
+  return typeof value === 'string' && (VIDEO_ACTIONS as readonly string[]).includes(value);
+}
+
+function clampedInteger(value: unknown, name: string, min: number, max: number, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error(`${name} must be a number`);
+  return Math.min(max, Math.max(min, Math.floor(value)));
+}
+
 type ToolContent =
   | { type: 'text'; text: string }
   | { type: 'image'; data: string; mimeType: string }
   | { type: 'audio'; data: string; mimeType: string };
 
-type EncodedViewportCapture = {
+type EncodedViewportImage = {
   success: true;
   width: number;
   height: number;
@@ -111,7 +243,9 @@ type EncodedViewportCapture = {
   message: string;
   source?: string;
   studioFastPathUnavailable?: string;
-} | {
+};
+
+type EncodedViewportCapture = EncodedViewportImage | {
   success: false;
   error: string;
   studioFastPathUnavailable?: string;
@@ -153,6 +287,10 @@ type StudioToolResponse = Record<string, unknown> & {
 };
 
 const MAX_INLINE_IMAGE_BYTES = 6_000_000;
+const MAX_SCREENSHOT_FRAMES = 16;
+const DEFAULT_SCREENSHOT_INTERVAL_MS = 500;
+const MAX_SCREENSHOT_INTERVAL_MS = 5_000;
+const MAX_SCREENSHOT_SEQUENCE_MS = 20_000;
 const MAX_MATRIX_IMAGE_BYTES = 8_000_000;
 const DEFAULT_ASSET_AUDIO_PREVIEWS = 3;
 const MAX_ASSET_AUDIO_PREVIEWS = 5;
@@ -162,12 +300,56 @@ const DEFAULT_ASSET_PREVIEW_DEPTH = 4;
 const MAX_ASSET_PREVIEW_HIERARCHY_NODES = 100;
 const MAX_SEARCH_ASSET_DESCRIPTION_LENGTH = 240;
 const ROBLOX_CREATOR_USER_ID = 1;
+
+export type UploadCreator = { userId: string } | { groupId: string };
+
+// Creator for an asset upload. Explicit arguments replace the environment
+// defaults entirely (groupId wins when both are passed); otherwise
+// ROBLOX_CREATOR_GROUP_ID wins over ROBLOX_CREATOR_USER_ID.
+export function resolveUploadCreator(userId?: string, groupId?: string): UploadCreator | undefined {
+  if (groupId) return { groupId };
+  if (userId) return { userId };
+  const envGroupId = process.env.ROBLOX_CREATOR_GROUP_ID;
+  if (envGroupId) return { groupId: envGroupId };
+  const envUserId = process.env.ROBLOX_CREATOR_USER_ID;
+  if (envUserId) return { userId: envUserId };
+  return undefined;
+}
 const MAX_DEVICE_MATRIX_ENTRIES = 6;
 const MAX_NETWORK_PACKET_LOSS_PERCENT = 0.5;
 const GREP_SCRIPTS_TIMEOUT_MS = 120_000;
 const MAX_GREP_PATTERN_UTF8_BYTES = 4096;
 const RUNTIME_LOG_PEER_TIMEOUT_MS = 5_000;
 const STUDIO_ASSISTANT_SOURCE_IMAGE_LABEL = 'Studio Assistant Source Image';
+
+/** Rejects a classFilter that is not one exact script class name. */
+function assertScriptClassFilter(tool: string, classFilter: unknown): void {
+  if (classFilter === undefined) return;
+  if (typeof classFilter !== 'string' || !SCRIPT_CLASS_FILTERS.some((className) => className === classFilter)) {
+    throw new Error(`${tool} classFilter must be one of ${SCRIPT_CLASS_FILTERS.join(', ')}`);
+  }
+}
+
+function optionalRevision(tool: string, value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new Error(`${tool} expected_revision must be a nonempty string`);
+  }
+  return value;
+}
+
+function optionalRevisionMap(tool: string, value: unknown): Record<string, string> | undefined {
+  if (value === undefined) return undefined;
+  const invalid = new Error(`${tool} expected_revisions must map script paths to nonempty revision strings`);
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw invalid;
+  const revisions: Record<string, string> = {};
+  for (const [scriptPath, revision] of Object.entries(value)) {
+    if (scriptPath.length === 0 || typeof revision !== 'string' || revision.length === 0) throw invalid;
+    revisions[scriptPath] = revision;
+  }
+  return revisions;
+}
+
 const CREATOR_STORE_SEARCH_TYPES = new Set<string>([
   'Audio',
   'Model',
@@ -260,12 +442,307 @@ function encodeImageFromRgbaResponse(
   };
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+// Under the Device Simulator the plugin reports the full device screen, the
+// space VirtualInput reads (safe-area insets included). StudioCaptureService
+// squeezes that screen into the viewport size and CaptureService returns it
+// unsqueezed but smaller, so either image is resampled to the screen size.
+// A plugin-side transport downscale (width < nativeWidth) is kept in proportion,
+// with nativeWidth/Height becoming the screen size so the downscale message
+// maps back to screen pixels. Returns undefined when nothing needs resampling.
+function resampleCaptureToDeviceScreen(response: RawImageCaptureResponse): RawImageCaptureResponse | undefined {
+  const { screenWidth, screenHeight, width, height, data } = response;
+  if (!screenWidth || !screenHeight || !width || !height || !data || response.source === 'host-window') return undefined;
+  const targetWidth = Math.max(1, Math.round(screenWidth * width / (response.nativeWidth ?? width)));
+  const targetHeight = Math.max(1, Math.round(screenHeight * height / (response.nativeHeight ?? height)));
+
+  let source: { width: number; height: number; rgba: Buffer };
+  if (response.encoding === 'png') {
+    source = decodePngBase64ToRgba(data);
+  } else {
+    source = { width, height, rgba: Buffer.from(data, 'base64') };
+    if (source.rgba.length !== width * height * 4) {
+      throw new Error(`raw capture is ${source.rgba.length} bytes, expected ${width * height * 4} for ${width}x${height}`);
+    }
+  }
+  const resampled = cropToViewport(
+    source.rgba, source.width, source.height,
+    { x: 0, y: 0, width: source.width, height: source.height },
+    targetWidth, targetHeight,
+  );
+  return {
+    ...response,
+    encoding: 'rgba8',
+    width: resampled.width,
+    height: resampled.height,
+    nativeWidth: screenWidth,
+    nativeHeight: screenHeight,
+    data: resampled.rgba.toString('base64'),
+  };
+}
+
+// An aborted signal rejects with its reason at once, so cancelled waits stop polling.
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  if (signal?.aborted) {
+    reject(signal.reason);
+    return promise;
+  }
+  const onAbort = () => {
+    clearTimeout(timer);
+    reject(signal?.reason);
+  };
+  const timer = setTimeout(() => {
+    signal?.removeEventListener('abort', onAbort);
+    resolve();
+  }, ms);
+  signal?.addEventListener('abort', onAbort, { once: true });
+  return promise;
+}
+
+// Resolves with the promise's value if it settles within ms, otherwise undefined.
+async function settledWithin<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+  const timeout = Promise.withResolvers<undefined>();
+  const timer = setTimeout(() => timeout.resolve(undefined), ms);
+  try {
+    return await Promise.race([promise, timeout.promise]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+const MAX_FAILURE_MESSAGE_LENGTH = 500;
+
+function boundedMessage(message: string): string {
+  return message.slice(0, MAX_FAILURE_MESSAGE_LENGTH);
+}
+
+// A failure's code, so callers can tell permission (forbidden_endpoint),
+// version (primary_unsupported), service (service_unavailable), routing, and
+// transport (request_timeout, peer_unregistered, ...) failures apart.
+function failureCode(error: unknown, fallback: string): string {
+  if (error instanceof RequestFailure || error instanceof StudioOperationError) return error.code;
+  if (error instanceof RoutingFailure) return error.routingError.code;
+  return fallback;
+}
+
+function codedError(error: unknown): { code: string; message: string } {
+  return { code: failureCode(error, 'studio_error'), message: boundedMessage(errorMessage(error)) };
+}
+
+// A fanned-out Peer request that rejected, shaped like a Studio handler failure.
+function peerRequestFailure(reason: unknown): { error: string; message: string } {
+  return { error: failureCode(reason, 'request_failed'), message: boundedMessage(errorMessage(reason)) };
+}
+
+function unretainedStatus(requestId: string): Record<string, unknown> {
+  return {
+    requestId,
+    state: 'unknown',
+    outcome: 'unknown',
+    message: 'No retained operation record. It may have expired, been evicted, or belonged to an earlier server session. Do not infer that the mutation was not executed.',
+  };
+}
+
+// For an upload no retry can join, its progress has no one to inform.
+const UNTRACKED_UPLOAD: ReferenceUploadProgress = {
+  sending: () => undefined,
+  accepted: () => undefined,
+  created: () => undefined,
+};
+
+// Bridge refusals at admission: no operation record was created, so nothing
+// under that ID can run. Any other failure may follow an admitted operation.
+const NOT_ADMITTED_FAILURE_CODES = new Set([
+  'invalid_operation_id', 'request_serialization_failed', 'request_too_large',
+  'request_capacity_exceeded', 'primary_unsupported', 'forbidden_endpoint',
+]);
+
+function generationNotAdmitted(error: unknown): boolean {
+  if (error instanceof RoutingFailure) return true;
+  return error instanceof RequestFailure && NOT_ADMITTED_FAILURE_CODES.has(error.code)
+    && error.details.stage === 'queued' && error.details.outcome === 'not_executed';
+}
+
+// pending: Studio may still be generating. A wait that ended without a result
+// is failed when nothing ran, otherwise unknown: a late result can still settle it.
+function generationPhase(status: RequestStatus): 'generating' | 'completed' | 'failed' | 'unknown' {
+  if (status.state === 'pending') return 'generating';
+  if (status.state === 'settled') return status.outcome === 'success' ? 'completed' : 'failed';
+  return status.outcome === 'not_executed' || status.executionOutcome === 'not_executed' ? 'failed' : 'unknown';
+}
+
+// edit, server, then clients in numeric order.
+function roleOrder(role: string): number {
+  if (role === 'edit') return 0;
+  if (role === 'server') return 1;
+  const client = /^client-(\d+)$/.exec(role);
+  return client ? 2 + Number(client[1]) : Number.MAX_SAFE_INTEGER;
+}
+
+// Budgeted tools (playtest lifecycle, wait_until) answer with text items only.
+type ToolCallResult = { content: Array<{ type: string; text: string }> };
+
+type ToolJobOutcome = { result: ToolCallResult } | { error: unknown };
+
+// A long tool call that outlived its response budget; get_request_status collects it.
+type ToolJob = {
+  id: string;
+  key: string;
+  tool: string;
+  action: string;
+  startedAt: number;
+  done: Promise<void>;
+  settledAt?: number;
+  outcome?: ToolJobOutcome;
+};
+
+const TOOL_JOB_RETENTION_MS = 5 * 60_000;
+const DEFAULT_RESPONSE_BUDGET_MS = 25_000;
+
+// MCP clients give up on a call after their own timeout and then report an
+// unknown outcome. Long calls therefore answer within this budget: work still
+// running returns a request id and get_request_status delivers the result.
+export function responseBudgetMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = Number(env.ROBLOX_STUDIO_MCP_RESPONSE_BUDGET_MS);
+  return Number.isFinite(raw) && raw > 0
+    ? Math.min(3_600_000, Math.max(1_000, Math.floor(raw)))
+    : DEFAULT_RESPONSE_BUDGET_MS;
+}
+
+/** eval_*_runtime wait_until polling. */
+export interface RuntimeWaitOptions {
+  wait_until?: string;
+  timeout_s?: number;
+  poll_ms?: number;
+}
+
+const DEFAULT_WAIT_TIMEOUT_S = 20;
+// One wait never outlasts the longest operation wait the bridge allows.
+const MAX_WAIT_TIMEOUT_S = MAX_OPERATION_WAIT_MS / 1000;
+const DEFAULT_WAIT_POLL_MS = 250;
+// Every probe is a bridge request whose result the bridge retains (at most
+// 1024, oldest evicted first). Long waits poll less often so one wait cannot
+// push out much of that history, including a retry's operation_id result.
+const MAX_WAIT_PROBES = 120;
+// Fallback for replies that lack the plugin's eval shape: Luau parse
+// diagnostics as `<chunk>:<line>: <message>`, or the engine's generic load failure.
+const WAIT_COMPILE_ERROR = /:\d+: (Expected|Incomplete statement|Malformed|Unfinished|Cannot use '\.\.\.' outside of a vararg function|String literal contains malformed escape sequence|Attribute name is missing)|Requested module experienced an error while loading/;
+// Plugin-side failures that also come back without output but are not about the payload.
+const EVAL_SETUP_ERROR = /^(ModuleScript Source set failed|Eval bridge returned invalid result)/;
+const PLAYTEST_NOT_RUNNING_ERROR = 'eval_*_runtime requires a running playtest.';
+const WAIT_YIELD_ERROR = 'wait_until must not yield';
+
+export type WaitProbeForm = 'expression' | 'block';
+
+// Runs the condition as a function body (the expression form gains
+// `return (...)`), keeping it on line 1 so Luau error lines match the caller's
+// text. The body runs in a coroutine: a condition that waits (WaitForChild,
+// task.wait, InvokeServer) is cancelled instead of staying suspended in the
+// game and holding a plugin request slot after the probe gave up on it. The
+// reply is "T" or "F" for truthiness followed by the value as text.
+export function buildWaitProbe(condition: string, form: WaitProbeForm = 'expression'): string {
+  const body = form === 'block' ? condition : `return (${condition}\n)`;
+  return `local __mcp_thread = coroutine.create(function() ${body}
+end)
+local __mcp_ok, __mcp_value = coroutine.resume(__mcp_thread)
+if coroutine.status(__mcp_thread) ~= "dead" then
+\ttask.cancel(__mcp_thread)
+\terror("${WAIT_YIELD_ERROR}: it called something that waits, such as WaitForChild, task.wait, or a remote call. Use FindFirstChild or read the state directly.", 0)
+end
+if not __mcp_ok then
+\terror(__mcp_value, 0)
+end
+local __mcp_shown
+if type(__mcp_value) == "table" then
+\tlocal ok, encoded = pcall(function() return game:GetService("HttpService"):JSONEncode(__mcp_value) end)
+\t__mcp_shown = if ok then encoded else tostring(__mcp_value)
+else
+\t__mcp_shown = tostring(__mcp_value)
+end
+return (if __mcp_value then "T" else "F") .. __mcp_shown`;
+}
+
+// The plugin's eval wrapper runs the payload under xpcall and always replies
+// with an output array, so a runtime error carries output. A payload that
+// failed to load (a compile error) is reported by the bridge without one.
+function isWaitLoadFailure(response: StudioToolResponse): boolean {
+  if (response.ok === true || response.output !== undefined) return false;
+  const error = typeof response.error === 'string' ? response.error : '';
+  if (response.bridge === 'ok' && response.ok === false) return !EVAL_SETUP_ERROR.test(error);
+  return WAIT_COMPILE_ERROR.test(error);
+}
+
+// Resolves after ms, or as soon as the signal aborts.
+function sleepUnlessAborted(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  const { promise, resolve } = Promise.withResolvers<void>();
+  const timer = setTimeout(done, ms);
+  signal?.addEventListener('abort', done, { once: true });
+  function done() {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', done);
+    resolve();
+  }
+  return promise;
+}
+
+/** A runtime peer a playtest start proved can run code, and how to address it. */
+export interface RuntimeReadyTarget {
+  role: string;
+  instance_id: string;
+  target: string;
+}
+
+type RuntimeEvalReadiness = {
+  ready: boolean;
+  targets: RuntimeReadyTarget[];
+  notReady: Array<{ role: string; error: string }>;
+  // Pending roles that left the scope; they do not come back, so the wait ended early.
+  disconnected: string[];
+};
+
+// Readiness-failure fields: the playtest is left running so the agent can inspect it,
+// and a new start is refused until it stops.
+function runtimeEvalFailure(readiness: RuntimeEvalReadiness, running: boolean, stopAction: 'stop' | 'end') {
+  return {
+    running,
+    disconnected: readiness.disconnected.length > 0 ? readiness.disconnected : undefined,
+    recoveryHint: !running
+      ? undefined
+      : readiness.disconnected.length > 0
+        ? `The playtest is still running without ${readiness.disconnected.join(', ')}; ${stopAction} the playtest and start again to get every peer back.`
+        : `The playtest is still running; retry eval on the notReady peers, or ${stopAction} the playtest before starting again.`,
+  };
+}
+
+const DEFAULT_PLAYTEST_READY_TIMEOUT_S = 90;
+
+// How long end lets test windows exit on their own after EndTest before closing them.
+const TEST_WINDOW_EXIT_GRACE_MS = 5000;
+
+type MultiplayerStartWait = { ok: boolean; roles: string[]; timedOut: boolean; phase?: string; error?: unknown };
+
+/** Test windows of a multiplayer playtest found by process, and what closing them did. */
+type TestWindowCleanup =
+  | { tracked: false; reason: string }
+  // listingFailed: this platform lists windows, but a listing failed, so none can be ruled out.
+  | { tracked: true; found: number; closed: number; remaining: number; listingFailed?: boolean; error?: string };
+
+function testWindowFields(cleanup: TestWindowCleanup): Record<string, unknown> {
+  if (!cleanup.tracked) return {};
+  return {
+    ...(cleanup.closed > 0 ? { closedTestWindows: cleanup.closed } : {}),
+    ...(cleanup.remaining > 0 ? { remainingTestWindows: cleanup.remaining } : {}),
+    ...(cleanup.error !== undefined ? { testWindowError: cleanup.error } : {}),
+  };
+}
+
+function isActiveMultiplayerPhase(phase: string | undefined): boolean {
+  return phase === 'starting' || phase === 'running';
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -452,6 +929,18 @@ function loadMicroProfilerBaseline(source: unknown, sourcePath: unknown): Record
   return undefined;
 }
 
+// Schema 2 summaries convert MicroProfiler ticks with the snapshot's clock.
+// Schema 1 assumed nanosecond ticks, inflating CPU absolute times (and deflating
+// count_per_s) by the CPU timer's GHz rate. CPU per-second rates are ratios of
+// two equally scaled values, so they stay comparable across versions. GPU ticks
+// were already nanoseconds, so schema-1 GPU rates were divided by an inflated
+// duration and are not comparable.
+function microProfilerSchema(body: Record<string, unknown>): 'snapshot_clock' | 'legacy' | undefined {
+  // A failed capture (error body) is not a summary of either kind.
+  if (typeof body.error === 'string') return undefined;
+  return numberField(body, 'schema_version') >= 2 ? 'snapshot_clock' : 'legacy';
+}
+
 function compareMicroProfilerRows(
   currentRows: Record<string, unknown>[],
   baselineRows: Record<string, unknown>[],
@@ -460,6 +949,7 @@ function compareMicroProfilerRows(
   keyForRow: (row: Record<string, unknown>) => string,
   labelForRow: (row: Record<string, unknown>, fallbackKey: string) => Record<string, unknown>,
   maxRows: number,
+  legacySide?: 'current' | 'baseline',
 ): Record<string, unknown>[] {
   const currentByKey = new Map<string, Record<string, unknown>>();
   const baselineByKey = new Map<string, Record<string, unknown>>();
@@ -514,6 +1004,14 @@ function compareMicroProfilerRows(
       delta_count_per_s: roundNumber(currentCountPerS - baselineCountPerS),
     };
     if (!usesFullIndex) row.match_scope = 'returned_rows';
+    if (legacySide !== undefined) {
+      for (const field of [
+        `${legacySide}_inclusive_us`, `${legacySide}_exclusive_us`, `${legacySide}_count_per_s`,
+        'delta_inclusive_us', 'delta_exclusive_us', 'delta_count_per_s',
+      ]) {
+        delete row[field];
+      }
+    }
     const pct = percentDelta(currentUsPerS, baselineUsPerS);
     if (pct !== undefined) row.delta_pct = pct;
     deltas.push(row);
@@ -531,6 +1029,11 @@ function compareMicroProfilerCaptures(
   const currentDurationMs = microProfilerDurationMs(current);
   const baselineDurationMs = microProfilerDurationMs(baseline);
   const maxRows = Math.max(1, Math.min(100, Math.trunc(options.maxRows ?? 20)));
+  const currentSchema = microProfilerSchema(current);
+  const baselineSchema = microProfilerSchema(baseline);
+  const legacySide = currentSchema === 'snapshot_clock' && baselineSchema === 'legacy'
+    ? 'baseline'
+    : baselineSchema === 'snapshot_clock' && currentSchema === 'legacy' ? 'current' : undefined;
 
   const groupDeltas = compareMicroProfilerRows(
     rowSet(current, 'groups', 'top_groups'),
@@ -540,6 +1043,7 @@ function compareMicroProfilerCaptures(
     (row) => stringField(row, 'group'),
     (row, key) => ({ group: stringField(row, 'group') || key }),
     maxRows,
+    legacySide,
   );
 
   const timerDeltas = compareMicroProfilerRows(
@@ -554,6 +1058,7 @@ function compareMicroProfilerCaptures(
       timer_id: row.timer_id,
     }),
     maxRows,
+    legacySide,
   );
 
   const threadDeltas = compareMicroProfilerRows(
@@ -568,6 +1073,7 @@ function compareMicroProfilerCaptures(
       is_gpu: row.is_gpu,
     }),
     maxRows,
+    legacySide,
   );
 
   const edgeDeltas = compareMicroProfilerRows(
@@ -591,11 +1097,12 @@ function compareMicroProfilerCaptures(
       child: nestedRecord(row, 'child') ?? { label: key },
     }),
     maxRows,
+    legacySide,
   );
 
   const currentHasIndex = asRecord(current.comparison_index) !== undefined;
   const baselineHasIndex = asRecord(baseline.comparison_index) !== undefined;
-  return {
+  const comparison: Record<string, unknown> = {
     baseline_label: options.baselineLabel ?? 'baseline',
     current_label: options.currentLabel ?? 'current',
     basis: 'inclusive_us_per_second normalized by each capture analysis duration; deltas use current minus baseline.',
@@ -612,6 +1119,12 @@ function compareMicroProfilerCaptures(
     threads: threadDeltas,
     call_edges: edgeDeltas,
   };
+  if (legacySide !== undefined) {
+    comparison.warnings = [
+      `The ${legacySide} summary predates schema_version 2 and assumed nanosecond MicroProfiler ticks, so its CPU absolute times and count_per_s are scaled by the CPU timer rate. Absolute and count-rate deltas are omitted; *_us_per_s deltas and delta_pct remain comparable for CPU work, but not for GPU-thread rows (include_gpu). Recapture it for full comparisons.`,
+    ];
+  }
+  return comparison;
 }
 
 const NETWORK_PROFILE_KEYS = [
@@ -774,6 +1287,13 @@ end
 
 error("Unsupported network simulation operation: " .. tostring(operation), 0)
 `.trim();
+}
+
+// Only for captures resampled into the simulated device screen.
+function deviceScreenNote(screen?: { width: number; height: number }): string {
+  if (screen === undefined) return '';
+  return ` Device Simulator: the image covers the full ${screen.width}x${screen.height} device screen ` +
+    `(safe-area insets included), the same space simulate_mouse_input uses, so coordinates read off it work directly.`;
 }
 
 function normalizeDeviceSimulatorResolution(value: unknown): { width: number; height: number } | undefined {
@@ -1022,6 +1542,22 @@ error("Unsupported device simulator operation: " .. tostring(opts.operation), 0)
 `.trim();
 }
 
+const isClientRole = (role: string): boolean => /^client-\d+$/.test(role);
+const isRuntimeRole = (role: string): boolean => role === 'server' || isClientRole(role);
+// Matches the plugin broker's BRIDGE_STALE_SECONDS: ten missed heartbeats.
+const CLIENT_BRIDGE_STALE_MS = 10_000;
+const anyRole = (): boolean => true;
+// Targets that address a whole scope rather than one Peer.
+const SCOPE_WIDE_TARGETS: ReadonlySet<string> = new Set(['all', 'all-clients', 'edit-and-clients']);
+
+/** A tool's target before an instance_id that names one Peer is applied. */
+interface TargetChoice {
+  requested: string | undefined;
+  fallback: string;
+  /** Roles the tool can act on; an instance_id naming another role only selects the scope. */
+  accepts: (role: string) => boolean;
+}
+
 export class RobloxStudioTools {
   private client: StudioHttpClient;
   private bridge: BridgeService;
@@ -1033,6 +1569,21 @@ export class RobloxStudioTools {
   private hostWindowCapture: HostWindowCaptureFn = captureStudioWindow;
   private hostViewportRects = new Map<string, HostViewportRectCacheEntry>();
   private viewportCaptureQueues = new Map<string, Promise<void>>();
+  // Linux: the Studio process behind each Instance. Registry lookups expire; a
+  // process found through its window does not.
+  private hostCaptureProcessIds = new Map<string, { processId?: number; cachedAt: number; discovered?: boolean }>();
+  // capture_video: the host recorder and the recordings started per Instance.
+  private videoRecorder: VideoRecorderBackend = createFfmpegVideoBackend();
+  private videoRecordings = new Map<string, ActiveVideoRecording>();
+  private videoStarting = new Set<string>();
+  // How long start waits for the encoder to fail fast before reporting success.
+  private videoStartGraceMs = VIDEO_START_GRACE_MS;
+  // generate_model reference images, shared by retries under one operation ID.
+  private readonly referenceUploads = new ReferenceUploads();
+  // Paces chunks of a client capture copied through the client broker.
+  private captureChunkPace: PaceCaptureChunk = idleAsLongAsRead;
+  // Long calls that outlived the response budget, by request id.
+  private readonly toolJobs = new Map<string, ToolJob>();
 
   constructor(bridge: BridgeService) {
     this.client = new StudioHttpClient(bridge);
@@ -1057,6 +1608,18 @@ export class RobloxStudioTools {
     return this.instanceManager.getLifecycleCapabilities();
   }
 
+  /** Studio launches whose authorize/complete handles only this process holds. */
+  retainedLaunchCount(): number {
+    return this.instanceManager.retainedLaunchCount();
+  }
+
+  /** Tool calls still running, including ones that answered "pending". */
+  runningToolJobCount(): number {
+    let running = 0;
+    for (const job of this.toolJobs.values()) if (job.outcome === undefined) running++;
+    return running;
+  }
+
   async dispose(): Promise<void> {
     this.unsubscribePeerRegistered();
     await this.managedConnectionAssociations;
@@ -1064,6 +1627,85 @@ export class RobloxStudioTools {
 
   private _textResult(body: Record<string, unknown>) {
     return { content: [{ type: 'text', text: JSON.stringify(body) }] };
+  }
+
+  // Runs `run` but answers within the response budget. A call still running then
+  // returns a pending request id; an identical call (same key) while it runs
+  // joins it instead of starting the work again.
+  // `run` gets a signal that follows the caller's only while the caller waits.
+  // Once the call answers pending, the work belongs to the server: an HTTP
+  // transport closes after sending that answer and aborts the request's signal
+  // ("Connection closed"), which must not stop the work it reported as running.
+  private async _withinResponseBudget(
+    tool: string,
+    action: string,
+    args: unknown[],
+    run: (signal: AbortSignal | undefined) => Promise<ToolCallResult>,
+    signal?: AbortSignal,
+  ): Promise<ToolCallResult> {
+    const now = Date.now();
+    for (const [id, job] of this.toolJobs) {
+      if (job.settledAt !== undefined && now - job.settledAt > TOOL_JOB_RETENTION_MS) this.toolJobs.delete(id);
+    }
+    const key = JSON.stringify([tool, action, ...args]);
+    let job = [...this.toolJobs.values()].find((candidate) => candidate.key === key && candidate.outcome === undefined);
+    const joined = job !== undefined;
+    let detachCaller = () => {};
+    if (!job) {
+      let jobSignal: AbortSignal | undefined;
+      if (signal) {
+        const jobAbort = new AbortController();
+        const forward = () => jobAbort.abort(signal.reason);
+        if (signal.aborted) forward();
+        else {
+          signal.addEventListener('abort', forward, { once: true });
+          detachCaller = () => signal.removeEventListener('abort', forward);
+        }
+        jobSignal = jobAbort.signal;
+      }
+      const created: ToolJob = { id: `${tool}-${randomUUID()}`, key, tool, action, startedAt: now, done: Promise.resolve() };
+      created.done = run(jobSignal).then(
+        (result) => { created.outcome = { result }; },
+        (error: unknown) => { created.outcome = { error }; },
+      ).finally(() => { created.settledAt = Date.now(); });
+      this.toolJobs.set(created.id, created);
+      job = created;
+    }
+    const outcome = await this._awaitToolJob(job, responseBudgetMs());
+    detachCaller();
+    if (!outcome) return this._textResult({ ...this._toolJobPending(job), ...(joined ? { joinedRunningCall: true } : {}) });
+    // A result delivered within the budget is not kept; a joined caller leaves it for the first.
+    if (!joined) this.toolJobs.delete(job.id);
+    if ('error' in outcome) throw outcome.error;
+    return outcome.result;
+  }
+
+  private async _awaitToolJob(job: ToolJob, waitMs: number, signal?: AbortSignal): Promise<ToolJobOutcome | undefined> {
+    if (job.outcome || waitMs <= 0 || signal?.aborted) return job.outcome;
+    const timer = Promise.withResolvers<void>();
+    const handle = setTimeout(timer.resolve, waitMs);
+    const abort = () => timer.resolve();
+    signal?.addEventListener('abort', abort, { once: true });
+    try {
+      await Promise.race([job.done, timer.promise]);
+    } finally {
+      clearTimeout(handle);
+      signal?.removeEventListener('abort', abort);
+    }
+    return job.outcome;
+  }
+
+  private _toolJobPending(job: ToolJob): Record<string, unknown> {
+    return {
+      requestId: job.id,
+      state: 'pending',
+      outcome: 'pending',
+      tool: job.tool,
+      action: job.action,
+      elapsedMs: Date.now() - job.startedAt,
+      // get_request_status rejects wait_ms above MAX_OPERATION_WAIT_MS, so never suggest more.
+      next: `Still running. Call get_request_status with request_id="${job.id}" and wait_ms up to ${Math.min(responseBudgetMs(), MAX_OPERATION_WAIT_MS)} to collect the result. Do not repeat the ${job.tool} call.`,
+    };
   }
 
   async getRobloxSkills(action: string, name?: string) {
@@ -1169,15 +1811,9 @@ export class RobloxStudioTools {
     return this.bridge.getPeersInScope(instanceId).find((peer) => peer.role === role);
   }
 
-  private _requestPeer(
-    endpoint: string,
-    data: unknown,
-    targetPeerId: string,
-    timeoutMs?: number,
-    signal?: AbortSignal,
-    operationId?: string,
-  ): Promise<StudioToolResponse> {
-    return this.client.request(endpoint, data, targetPeerId, timeoutMs, signal, operationId) as Promise<StudioToolResponse>;
+  // Forwards exactly the arguments given, so optional recovery fields stay absent.
+  private _requestPeer(...args: Parameters<StudioHttpClient['request']>): Promise<StudioToolResponse> {
+    return this.client.request(...args) as Promise<StudioToolResponse>;
   }
 
   private async _request(
@@ -1205,15 +1841,27 @@ export class RobloxStudioTools {
   private async _callSingle(
     endpoint: string,
     data: unknown,
-    target: string | undefined,
+    target: string | TargetChoice | undefined,
     instance_id: string | undefined,
     timeoutMs?: number,
     signal?: AbortSignal,
     operationId?: string,
   ): Promise<StudioToolResponse> {
+    return this._withSinglePeer(target, instance_id, signal, (targetPeerId) =>
+      this._requestPeer(endpoint, data, targetPeerId, timeoutMs, signal, operationId));
+  }
+
+  // Dispatch runs in the same turn as resolution, so a known topology queues at once.
+  private async _withSinglePeer<T>(
+    target: string | TargetChoice | undefined,
+    instance_id: string | undefined,
+    signal: AbortSignal | undefined,
+    dispatch: (targetPeerId: string, targetInstanceId: string) => Promise<T>,
+  ): Promise<T> {
     const refresh = this.bridge.refreshTopologyForRouting(signal);
     if (refresh) await refresh;
-    const resolved = this.bridge.resolveTarget({ instance_id, target });
+    const role = typeof target === 'object' ? this._targetForInstanceId(instance_id, target) : target;
+    const resolved = this.bridge.resolveTarget({ instance_id, target: role });
     if (!resolved.ok) throw new RoutingFailure(resolved.error);
     if (resolved.mode !== 'single') {
       throw new RoutingFailure({
@@ -1222,33 +1870,85 @@ export class RobloxStudioTools {
         data: this._routingErrorData(),
       });
     }
-    return this._requestPeer(endpoint, data, resolved.targetPeerId, timeoutMs, signal, operationId);
+    return dispatch(resolved.targetPeerId, resolved.targetInstanceId);
+  }
+
+  // A grouped runtime process ID, or its role-suffixed Instance ID, names exactly
+  // one Peer. Solo playtest Peers share one Instance ID, so it names none of them.
+  private _peerSelectedByInstanceId(instance_id: string | undefined): StudioPeer | undefined {
+    if (instance_id === undefined) return undefined;
+    const selected = this.bridge.getPeersInScope(instance_id).filter((peer) =>
+      isRuntimeRole(peer.role) &&
+      (instance_id === peer.instanceId || instance_id === `${peer.instanceId}-${peer.role}`));
+    return selected.length === 1 ? selected[0] : undefined;
+  }
+
+  // Apply a Peer-naming instance_id to a tool's target after topology refresh: it
+  // replaces the tool default, and a different single-Peer target is rejected
+  // instead of silently acting on another Peer.
+  private _targetForInstanceId(instance_id: string | undefined, choice: TargetChoice): string {
+    const requested = choice.requested || undefined;
+    const selected = this._peerSelectedByInstanceId(instance_id);
+    if (!selected || instance_id === undefined || !choice.accepts(selected.role)) return requested ?? choice.fallback;
+    if (requested === undefined) return selected.role;
+    if (requested !== selected.role && !SCOPE_WIDE_TARGETS.has(requested)) {
+      // A playtest Peer that left (a client whose connection dropped) can leave
+      // one runtime Peer that the Instance ID then appears to select. The real
+      // problem is the missing role, not an ambiguous target.
+      const roles = this.bridge.getPeersInScope(instance_id).map((peer) => peer.role);
+      if (!roles.includes(requested)) {
+        throw new RoutingFailure({
+          code: 'target_role_not_present_on_instance',
+          message: `instance_id "${instance_id}" has no ${requested} Peer; connected roles: ${roles.join(', ') || 'none'}. A playtest client that disconnected does not return; restart the playtest to get it back.`,
+          data: this._routingErrorData(),
+        });
+      }
+      throw new RoutingFailure({
+        code: 'ambiguous_target',
+        message: `instance_id "${instance_id}" selects ${selected.role}, but target=${requested}. Omit target, pass target=${selected.role}, or pass the controller Instance ID with target=${requested}.`,
+        data: this._routingErrorData(),
+      });
+    }
+    return requested;
   }
 
   // Honor an explicitly selected client for viewport/input operations; otherwise
   // prefer the first client in the scope, then retain the default Peer's Instance.
   private _resolveRuntime(instance_id?: string): { instanceId: string; clientRole?: string } {
     const resolved = this.bridge.resolveTarget({ instance_id, target: undefined });
-    if (!resolved.ok) throw new RoutingFailure(resolved.error);
-    if (resolved.mode !== 'single') {
+    let scopePeers: StudioPeer[];
+    let defaultInstanceId: string | undefined;
+    if (resolved.ok) {
+      if (resolved.mode !== 'single') {
+        throw new RoutingFailure({
+          code: 'target_role_not_present_on_instance',
+          message: 'A single runtime target is required.',
+          data: this._routingErrorData(),
+        });
+      }
+      scopePeers = this.bridge.getPeersInScope(resolved.targetInstanceId);
+      defaultInstanceId = resolved.targetInstanceId;
+    } else if (resolved.error.code === 'target_role_required') {
+      // Without an edit Peer (for example, during some solo playtests), generic
+      // routing cannot pick a default role, but a client viewport is still valid.
+      // resolveTarget already confirmed exactly one scope when instance_id is omitted.
+      scopePeers = instance_id !== undefined ? this.bridge.getPeersInScope(instance_id) : this.bridge.getPeers();
+    } else {
+      throw new RoutingFailure(resolved.error);
+    }
+    const named = this._peerSelectedByInstanceId(instance_id);
+    const client = (named && isClientRole(named.role) ? named : undefined) ?? scopePeers
+      .filter((peer) => isClientRole(peer.role))
+      .sort((a, b) => a.role.localeCompare(b.role) || a.peerId.localeCompare(b.peerId))[0];
+    if (client) return { instanceId: client.instanceId, clientRole: client.role };
+    if (defaultInstanceId === undefined) {
       throw new RoutingFailure({
         code: 'target_role_not_present_on_instance',
-        message: 'A single runtime target is required.',
+        message: `No edit or client viewport is connected in this scope. Connected roles: ${scopePeers.map((peer) => peer.role).join(', ')}.`,
         data: this._routingErrorData(),
       });
     }
-    const clients = this.bridge.getPeersInScope(resolved.targetInstanceId)
-      .filter((peer) => /^client-\d+$/.test(peer.role));
-    // Generic routing selects a group scope. Preserve a client process/role alias
-    // supplied by the caller before applying the scope's default client.
-    const selectedClients = clients.filter((peer) =>
-      instance_id === peer.instanceId || instance_id === `${peer.instanceId}-${peer.role}`);
-    const client = selectedClients.length === 1 ? selectedClients[0] : clients
-      .sort((a, b) => a.role.localeCompare(b.role) || a.peerId.localeCompare(b.peerId))[0];
-    return {
-      instanceId: client?.instanceId ?? resolved.targetInstanceId,
-      clientRole: client?.role,
-    };
+    return { instanceId: defaultInstanceId };
   }
 
   // Resolve synchronously after the caller has refreshed and captured its topology.
@@ -1334,7 +2034,7 @@ export class RobloxStudioTools {
     instance_id: string | undefined,
     toolName: string,
   ): { instanceId: string; role: string; selectedTarget: string } {
-    const selectedTarget = target ?? 'edit';
+    const selectedTarget = this._targetForInstanceId(instance_id, { requested: target, fallback: 'edit', accepts: isClientRole });
     if (selectedTarget === 'server' || selectedTarget === 'all' || selectedTarget === 'all-clients') {
       throw new Error(`${toolName} target must be "edit" or "client-N" (got: ${selectedTarget})`);
     }
@@ -1349,7 +2049,7 @@ export class RobloxStudioTools {
     target: string | undefined,
     instance_id: string | undefined,
   ): { instanceId: string; selectedTarget: string; roles: string[] } {
-    const selectedTarget = target ?? 'edit';
+    const selectedTarget = this._targetForInstanceId(instance_id, { requested: target, fallback: 'edit', accepts: isClientRole });
     if (selectedTarget === 'all-clients') {
       const instanceId = this._resolveInstanceIdOnly(instance_id);
       const roles = this._clientRolesForScope(instanceId);
@@ -1380,7 +2080,7 @@ export class RobloxStudioTools {
     instance_id: string | undefined,
     toolName: string,
   ): { instanceId: string; selectedTarget: string; roles: string[]; warnings: string[] } {
-    const selectedTarget = target ?? 'edit-and-clients';
+    const selectedTarget = this._targetForInstanceId(instance_id, { requested: target, fallback: 'edit-and-clients', accepts: isClientRole });
     if (selectedTarget === 'server' || selectedTarget === 'all') {
       throw new Error(`${toolName} target must be "edit", "client-N", "all-clients", or "edit-and-clients" (got: ${selectedTarget})`);
     }
@@ -1447,11 +2147,33 @@ export class RobloxStudioTools {
     }
   }
 
+  // A primary of this version serves simulation reads natively; an older one
+  // only through generated Luau, which a restricted /proxy refuses.
+  private _supportsSimulationReads(): boolean {
+    return this.bridge.supportsPrimaryFeature('simulation_reads');
+  }
+
+  private _parseSimulationReadResponse(response: unknown, label: string): unknown {
+    const record = asRecord(response);
+    if (!record) throw new StudioOperationError(`${label} returned an invalid response`, 'invalid_response');
+    const { success, error, message, ...details } = record;
+    if (success === false) {
+      const code = typeof error === 'string' && error !== '' ? error : 'read_failed';
+      throw new StudioOperationError(typeof message === 'string' && message !== '' ? message : `${label} failed: ${code}`, code, details);
+    }
+    if (typeof error === 'string') throw new StudioOperationError(error, 'studio_error');
+    return response;
+  }
+
   private async _executeNetworkStateOperation(
     instanceId: string,
     role: string,
     operation: 'get' | 'reset',
   ): Promise<unknown> {
+    if (operation === 'get' && this._supportsSimulationReads()) {
+      const response = await this._request('/api/get-network-simulation-state', {}, instanceId, role);
+      return this._parseSimulationReadResponse(response, 'network simulation get');
+    }
     const code = buildNetworkStateLuau(operation);
     const response = await this._request('/api/execute-luau', { code }, instanceId, role);
     return this._parseExecuteLuauJsonResponse(response, `network simulation ${operation}`);
@@ -1463,6 +2185,12 @@ export class RobloxStudioTools {
     operation: 'get' | 'set',
     options: Record<string, unknown>,
   ): Promise<unknown> {
+    if (operation === 'get' && this._supportsSimulationReads()) {
+      const data: Record<string, unknown> = { includeDeviceList: options.includeDeviceList !== false };
+      if (options.deviceId !== undefined) data.deviceId = options.deviceId;
+      const response = await this._request('/api/get-device-simulator-state', data, instanceId, role);
+      return this._parseSimulationReadResponse(response, 'device simulator get');
+    }
     const code = buildDeviceSimulatorLuau(operation, options);
     const response = await this._request('/api/execute-luau', { code }, instanceId, role);
     return this._parseExecuteLuauJsonResponse(response, `device simulator ${operation}`);
@@ -1587,10 +2315,12 @@ export class RobloxStudioTools {
     connectedAfter: number,
     requiredRoles: string[],
     timeoutSec = 60,
-  ): Promise<{ ok: boolean; roles: string[]; timedOut: boolean }> {
+    soloStart?: { editPeerId: string; testId: string },
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; roles: string[]; timedOut: boolean; studioError?: string }> {
     const deadline = Date.now() + timeoutSec * 1000;
     while (Date.now() < deadline) {
-      const refresh = this.bridge.refreshTopologyForRouting();
+      const refresh = this.bridge.refreshTopologyForRouting(signal);
       if (refresh) await refresh;
       const peers = this.bridge.getPeersInScope(instanceId);
       const roles = peers.map((peer) => peer.role);
@@ -1602,7 +2332,13 @@ export class RobloxStudioTools {
       if (requiredRoles.every((role) => freshRoles.has(role))) {
         return { ok: true, roles, timedOut: false };
       }
-      await sleep(250);
+      if (soloStart) {
+        const studioError = await this._soloStartFailure(soloStart.editPeerId, soloStart.testId, deadline);
+        if (studioError !== undefined) {
+          return { ok: false, roles: this._rolesForScope(instanceId), timedOut: false, studioError };
+        }
+      }
+      await sleep(250, signal);
     }
     return {
       ok: false,
@@ -1611,6 +2347,70 @@ export class RobloxStudioTools {
     };
   }
 
+  // Studio's error when the edit plugin's Execute*Async call for this start failed.
+  private async _soloStartFailure(editPeerId: string, testId: string, deadline: number): Promise<string | undefined> {
+    try {
+      const remainingMs = Math.max(1, Math.min(1000, deadline - Date.now()));
+      const editState = await this._requestPeer('/api/multiplayer-test-state', {}, editPeerId, remainingMs);
+      const solo: unknown = editState?.soloSession;
+      if (solo === null || typeof solo !== 'object' || !('testId' in solo) || !('phase' in solo)) return undefined;
+      if (solo.testId !== testId || solo.phase !== 'failed') return undefined;
+      return 'error' in solo && typeof solo.error === 'string' ? solo.error : 'unknown error';
+    } catch {
+      // The edit peer may be busy while Studio starts the test; readiness decides.
+      return undefined;
+    }
+  }
+
+  // A registered runtime peer can still be loading; a trivial eval proves its
+  // DataModel runs code. Polls every runtime role until each answers, one leaves,
+  // or the deadline passes, then lists how to address each peer that answered.
+  private async _waitForRuntimeEval(instanceId: string, deadline: number, signal?: AbortSignal): Promise<RuntimeEvalReadiness> {
+    const pending = new Map(this._runtimeTargetsForScope(instanceId).map((peer) => [peer.role, 'not probed']));
+    const disconnected: string[] = [];
+    let firstPass = true;
+    probing: while (pending.size > 0) {
+      for (const role of [...pending.keys()]) {
+        // A playtest peer that left does not return, so polling it until the deadline is pointless.
+        const present = new Set(this._runtimeTargetsForScope(instanceId).map((peer) => peer.role));
+        disconnected.push(...[...pending.keys()].filter((pendingRole) => !present.has(pendingRole)));
+        if (disconnected.length > 0) {
+          for (const gone of disconnected) pending.set(gone, 'disconnected before answering an eval');
+          break probing;
+        }
+        // Every peer gets one probe of at least 1 s, so a start that detected its
+        // peers just before the deadline still reports a real error for each one.
+        // Later probes never start, nor run, past the deadline.
+        const remainingMs = deadline - Date.now();
+        if (!firstPass && remainingMs <= 0) break probing;
+        const timeoutMs = firstPass ? Math.max(1_000, Math.min(5_000, remainingMs)) : Math.min(5_000, remainingMs);
+        try {
+          const response = await this._request('/api/eval-runtime', { code: 'return true' }, instanceId, role, timeoutMs, signal);
+          if (response.ok === true) pending.delete(role);
+          else pending.set(role, String(response.error ?? 'eval did not succeed'));
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          pending.set(role, errorMessage(error));
+        }
+      }
+      firstPass = false;
+      if (pending.size === 0 || Date.now() >= deadline) break;
+      await sleep(250, signal);
+    }
+    // Solo runtime peers share the edit Instance ID and need target=<role>; grouped
+    // peers also answer to their role-suffixed ID. Passing both always works.
+    const grouped = this.bridge.getMultiplayerGroups().some((group) => group.instanceIds.includes(instanceId));
+    const peers = this._runtimeTargetsForScope(instanceId).filter((peer) => !pending.has(peer.role));
+    const targets = ['server', ...this._clientRolesForScope(instanceId)]
+      .flatMap((role) => peers.filter((peer) => peer.role === role))
+      .map((peer) => ({ role: peer.role, instance_id: grouped ? `${peer.instanceId}-${peer.role}` : peer.instanceId, target: peer.role }));
+    return {
+      ready: pending.size === 0,
+      targets,
+      notReady: [...pending].map(([role, error]) => ({ role, error })),
+      disconnected,
+    };
+  }
 
   async getFileTree(path: string = '', instance_id?: string) {
     const response = await this._callSingle('/api/file-tree', { path }, undefined, instance_id);
@@ -1656,7 +2456,14 @@ export class RobloxStudioTools {
     }));
   }
 
-  // Monetization APIs address a universe, which Studio reports as game.GameId.
+  async manageExperience(request: Record<string, unknown>, instance_id?: string) {
+    return this._textResult(await runManageExperience(request, {
+      client: this.openCloudClient,
+      connectedUniverseId: () => this._connectedUniverseId(instance_id),
+    }));
+  }
+
+  // Open Cloud universe APIs address a universe, which Studio reports as game.GameId.
   private async _connectedUniverseId(instance_id?: string): Promise<number> {
     let info: StudioToolResponse;
     try {
@@ -1673,11 +2480,20 @@ export class RobloxStudioTools {
     return typeof info.gameId === 'number' ? info.gameId : 0;
   }
 
-  async searchObjects(query: string, searchType: string = 'name', propertyName?: string, instance_id?: string) {
+  async searchObjects(query: string | undefined, options: {
+    searchType?: string;
+    propertyName?: string;
+    path?: string;
+    className?: string;
+    maxResults?: number;
+  } = {}, instance_id?: string) {
     const response = await this._callSingle('/api/search-objects', {
       query,
-      searchType,
-      propertyName
+      searchType: options.searchType ?? 'name',
+      propertyName: options.propertyName,
+      path: options.path,
+      className: options.className,
+      maxResults: options.maxResults,
     }, undefined, instance_id);
     return {
       content: [
@@ -1755,11 +2571,31 @@ export class RobloxStudioTools {
     };
   }
 
-  async setProperties(instancePath: string, properties: Record<string, unknown>, instance_id?: string, operation_id?: string) {
+  async setProperties(
+    instancePath: string,
+    properties: Record<string, unknown>,
+    instance_id?: string,
+    operation_id?: string,
+    options: { atomic?: unknown; dryRun?: unknown } = {},
+  ) {
     if (!instancePath || !properties) {
       throw new Error('instancePath and properties are required for set_properties');
     }
-    const response = await this._callSingle('/api/set-properties', { instancePath, properties }, undefined, instance_id, undefined, undefined, operation_id);
+    const { atomic, dryRun } = options;
+    if (atomic !== undefined && typeof atomic !== 'boolean') {
+      throw new Error('set_properties atomic must be a boolean');
+    }
+    if (dryRun !== undefined && typeof dryRun !== 'boolean') {
+      throw new Error('set_properties dryRun must be a boolean');
+    }
+    if (dryRun === true && atomic !== true) {
+      throw new Error('set_properties dryRun requires atomic: true');
+    }
+    // Omitted options keep the original payload, and with it the operation fingerprint.
+    const payload: Record<string, unknown> = { instancePath, properties };
+    if (atomic !== undefined) payload.atomic = atomic;
+    if (dryRun !== undefined) payload.dryRun = dryRun;
+    const response = await this._callSingle('/api/set-properties', payload, undefined, instance_id, undefined, undefined, operation_id);
     return { content: [{ type: 'text', text: JSON.stringify(response) }] };
   }
 
@@ -1771,7 +2607,7 @@ export class RobloxStudioTools {
     const response = await this._callSingle('/api/get-script-source', { instancePath, startLine, endLine }, undefined, instance_id);
 
     if (response.error) {
-      return this._textResult({ error: response.error });
+      return this._textResult({ error: response.error, ...pathNotice(response) });
     }
     const pathStr = (response.instancePath as string) || instancePath;
     const showRange = Boolean(response.isPartial || response.truncated)
@@ -1781,75 +2617,120 @@ export class RobloxStudioTools {
       path: pathStr,
       className: response.className,
       lineCount: response.lineCount,
+      ...(typeof response.revision === 'string' ? { revision: response.revision } : {}),
       ...(showRange ? { startLine: response.startLine, endLine: response.endLine } : {}),
       ...(response.enabled === false ? { enabled: false } : {}),
       ...(response.truncated ? { truncated: true } : {}),
       ...(typeof response.note === 'string' && response.note.length > 0 ? { note: response.note } : {}),
+      ...pathNotice(response),
       source: response.numberedSource || response.source,
     });
   }
 
-  async setScriptSource(instancePath: string, source: string, instance_id?: string) {
+  async setScriptSource(instancePath: string, source: string, instance_id?: string, operation_id?: string, expected_revision?: string) {
     if (!instancePath || typeof source !== 'string') {
       throw new Error('Instance path and source code string are required for set_script_source');
     }
-    const response = await this._callSingle('/api/set-script-source', { instancePath, source }, undefined, instance_id);
-    return {
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify(response)
-        }
-      ]
-    };
+    const expectedRevision = optionalRevision('set_script_source', expected_revision);
+    const response = await this._callSingle('/api/set-script-source', {
+      instancePath,
+      source,
+      ...(expectedRevision === undefined ? {} : { expectedRevision }),
+    }, undefined, instance_id, undefined, undefined, operation_id);
+    return this._textResult(response);
   }
 
 
-  async editScriptLines(instancePath: string, oldString: string, newString: string, startLine?: number, instance_id?: string) {
-    if (!instancePath || typeof oldString !== 'string' || typeof newString !== 'string') {
-      throw new Error('Instance path, old_string, and new_string are required for edit_script_lines');
+  async editScriptLines(
+    instancePath: string,
+    edits: ScriptEdit[],
+    options: { expectedRevision?: string; dryRun?: boolean } = {},
+    instance_id?: string,
+    operation_id?: string,
+  ) {
+    if (!instancePath || !Array.isArray(edits) || edits.length === 0) {
+      throw new Error('Instance path and old_string/new_string or edits are required for edit_script_lines');
     }
-    const payload: Record<string, unknown> = { instancePath, old_string: oldString, new_string: newString };
-    if (startLine !== undefined) payload.startLine = startLine;
-    const response = await this._callSingle('/api/edit-script-lines', payload, undefined, instance_id);
-    return {
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify(response)
-        }
-      ]
-    };
+    if (edits.length > MAX_SCRIPT_EDITS) {
+      throw new Error(`edit_script_lines accepts at most ${MAX_SCRIPT_EDITS} edits`);
+    }
+    edits.forEach((edit, index) => {
+      if (typeof edit.oldString !== 'string' || typeof edit.newString !== 'string') {
+        throw new Error(edits.length === 1
+          ? 'Instance path, old_string, and new_string are required for edit_script_lines'
+          : `edit_script_lines edits[${index}] requires old_string and new_string`);
+      }
+    });
+    const { expectedRevision, dryRun } = options;
+    if (expectedRevision !== undefined && (typeof expectedRevision !== 'string' || expectedRevision.length === 0)) {
+      throw new Error('edit_script_lines expected_revision must be a nonempty string');
+    }
+    if (dryRun !== undefined && typeof dryRun !== 'boolean') {
+      throw new Error('edit_script_lines dry_run must be a boolean');
+    }
+
+    const payload: Record<string, unknown> = { instancePath };
+    if (edits.length === 1 && expectedRevision === undefined && !dryRun) {
+      // A plain single edit keeps the legacy shape. Batches, revisions, and
+      // previews only use `edits`, so a plugin that predates them rejects the
+      // request for missing old_string instead of applying it unchecked.
+      const [edit] = edits;
+      payload.old_string = edit.oldString;
+      payload.new_string = edit.newString;
+      if (edit.startLine !== undefined) payload.startLine = edit.startLine;
+    } else {
+      payload.edits = edits.map((edit) => ({
+        old_string: edit.oldString,
+        new_string: edit.newString,
+        ...(edit.startLine !== undefined ? { startLine: edit.startLine } : {}),
+      }));
+      if (expectedRevision !== undefined) payload.expectedRevision = expectedRevision;
+      if (dryRun) payload.dryRun = true;
+    }
+    const response = await this._callSingle('/api/edit-script-lines', payload, undefined, instance_id, undefined, undefined, operation_id);
+    return this._textResult(response);
   }
 
-  async insertScriptLines(instancePath: string, afterLine: number, newContent: string, instance_id?: string) {
+  async insertScriptLines(
+    instancePath: string,
+    afterLine: number,
+    newContent: string,
+    instance_id?: string,
+    operation_id?: string,
+    expected_revision?: string,
+  ) {
     if (!instancePath || typeof newContent !== 'string') {
       throw new Error('Instance path and newContent are required for insert_script_lines');
     }
-    const response = await this._callSingle('/api/insert-script-lines', { instancePath, afterLine: afterLine || 0, newContent }, undefined, instance_id);
-    return {
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify(response)
-        }
-      ]
-    };
+    const expectedRevision = optionalRevision('insert_script_lines', expected_revision);
+    const response = await this._callSingle('/api/insert-script-lines', {
+      instancePath,
+      afterLine: afterLine || 0,
+      newContent,
+      ...(expectedRevision === undefined ? {} : { expectedRevision }),
+    }, undefined, instance_id, undefined, undefined, operation_id);
+    return this._textResult(response);
   }
 
-  async deleteScriptLines(instancePath: string, startLine: number, endLine: number, instance_id?: string) {
+  async deleteScriptLines(
+    instancePath: string,
+    startLine: number,
+    endLine: number,
+    instance_id?: string,
+    operation_id?: string,
+    expected_revision?: string,
+  ) {
     if (!instancePath || !startLine || !endLine) {
       throw new Error('Instance path, startLine, and endLine are required for delete_script_lines');
     }
-    const response = await this._callSingle('/api/delete-script-lines', { instancePath, startLine, endLine }, undefined, instance_id);
-    return {
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify(response)
-        }
-      ]
-    };
+    const expectedRevision = optionalRevision('delete_script_lines', expected_revision);
+    const response = await this._callSingle('/api/delete-script-lines', {
+      instancePath,
+      startLine,
+      endLine,
+      ...(expectedRevision === undefined ? {} : { expectedRevision }),
+    }, undefined, instance_id, undefined, undefined, operation_id);
+    return this._textResult(response);
   }
 
 
@@ -1874,6 +2755,7 @@ export class RobloxStudioTools {
     if (Buffer.byteLength(pattern, 'utf8') > MAX_GREP_PATTERN_UTF8_BYTES) {
       throw new Error(`Pattern must not exceed ${MAX_GREP_PATTERN_UTF8_BYTES} UTF-8 bytes`);
     }
+    assertScriptClassFilter('grep_scripts', options?.classFilter);
     const response = await this._callSingle('/api/grep-scripts', {
       pattern,
       ...(options ?? {}),
@@ -2009,7 +2891,7 @@ export class RobloxStudioTools {
     if (!code) {
       throw new Error('Code is required for execute_luau');
     }
-    const response = await this._callSingle('/api/execute-luau', { code }, target || 'edit', instance_id, undefined, undefined, operation_id);
+    const response = await this._callSingle('/api/execute-luau', { code }, { requested: target, fallback: 'edit', accepts: anyRole }, instance_id, undefined, undefined, operation_id);
     return {
       content: [
         {
@@ -2020,38 +2902,132 @@ export class RobloxStudioTools {
     };
   }
 
-  async evalServerRuntime(code: string, instance_id?: string) {
-    if (!code) {
-      throw new Error('Code is required for eval_server_runtime');
+  async evalServerRuntime(code: string | undefined, instance_id?: string, operation_id?: string, wait: RuntimeWaitOptions = {}, signal?: AbortSignal) {
+    if (!code && wait.wait_until === undefined) {
+      throw new Error('eval_server_runtime requires code or wait_until');
     }
-    const response = await this._callSingle('/api/eval-runtime', { code }, 'server', instance_id);
-    return {
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify(response)
-        }
-      ]
-    };
+    return this._evalRuntime('eval_server_runtime', 'server', code, instance_id, operation_id, wait, signal);
   }
 
-  async evalClientRuntime(code: string, target?: string, instance_id?: string) {
-    if (!code) {
-      throw new Error('Code is required for eval_client_runtime');
+  async evalClientRuntime(code: string | undefined, target?: string, instance_id?: string, operation_id?: string, wait: RuntimeWaitOptions = {}, signal?: AbortSignal) {
+    if (!code && wait.wait_until === undefined) {
+      throw new Error('eval_client_runtime requires code or wait_until');
     }
-    const clientTarget = target || 'client-1';
-    if (!clientTarget.startsWith('client-')) {
-      throw new Error(`eval_client_runtime requires target=client-N (got: ${clientTarget})`);
+    if (target && !target.startsWith('client-')) {
+      throw new Error(`eval_client_runtime requires target=client-N (got: ${target})`);
     }
-    const response = await this._callSingle('/api/eval-runtime', { code }, clientTarget, instance_id);
-    return {
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify(response)
+    return this._evalRuntime(
+      'eval_client_runtime', { requested: target, fallback: 'client-1', accepts: isClientRole }, code, instance_id, operation_id, wait, signal,
+    );
+  }
+
+  // operation_id binds the one run of `code`; wait_until probes repeat, so they never carry it.
+  private async _evalRuntime(
+    tool: string,
+    target: string | TargetChoice,
+    code: string | undefined,
+    instance_id: string | undefined,
+    operation_id: string | undefined,
+    wait: RuntimeWaitOptions,
+    signal: AbortSignal | undefined,
+  ): Promise<ToolCallResult> {
+    const condition = wait.wait_until;
+    if (condition === undefined) {
+      return this._textResult(await this._callSingle('/api/eval-runtime', { code }, target, instance_id, undefined, undefined, operation_id));
+    }
+    if (typeof condition !== 'string' || !condition.trim()) {
+      throw new Error(`${tool} wait_until must be a non-empty Luau expression or code block`);
+    }
+    const timeoutS = wait.timeout_s ?? DEFAULT_WAIT_TIMEOUT_S;
+    if (typeof timeoutS !== 'number' || !Number.isFinite(timeoutS) || timeoutS <= 0 || timeoutS > MAX_WAIT_TIMEOUT_S) {
+      throw new Error(`${tool} timeout_s must be a number above 0 and at most ${MAX_WAIT_TIMEOUT_S}`);
+    }
+    const pollMs = wait.poll_ms ?? DEFAULT_WAIT_POLL_MS;
+    if (!Number.isInteger(pollMs) || pollMs < 50 || pollMs > 10_000) {
+      throw new Error(`${tool} poll_ms must be an integer from 50 to 10000`);
+    }
+    // Key on the target as the caller passed it: an omitted target routes by
+    // instance_id, so it can reach a different peer than an explicit client-N.
+    const requestedTarget = typeof target === 'string' ? target : target.requested;
+    return this._withinResponseBudget(tool, 'wait_until', [instance_id, requestedTarget, code, condition, timeoutS, pollMs, operation_id], async (signal) => {
+      const intervalMs = Math.max(pollMs, Math.ceil(timeoutS * 1000 / MAX_WAIT_PROBES));
+      const startedAt = Date.now();
+      const deadline = startedAt + timeoutS * 1000;
+      const finish = (body: Record<string, unknown>) => this._textResult({ ...body, elapsed_ms: Date.now() - startedAt });
+      // Once a request has been routed, a later routing failure means the peer
+      // left mid-wait; before that it is the caller's targeting error.
+      let routedRole: string | undefined;
+      const send = (data: { code: string }, timeoutMs?: number, requestSignal?: AbortSignal, operationId?: string) =>
+        this._withSinglePeer(target, instance_id, requestSignal, (targetPeerId) => {
+          routedRole = this.bridge.getPeerById(targetPeerId)?.role
+            ?? (typeof target === 'string' ? target : target.requested ?? target.fallback);
+          return this._requestPeer('/api/eval-runtime', data, targetPeerId, timeoutMs, requestSignal, operationId);
+        });
+      let codeResult: Record<string, unknown> = {};
+      if (code) {
+        const response = await send({ code }, undefined, undefined, operation_id);
+        if (response.ok !== true) {
+          return finish({ ...response, satisfied: false, polls: 0, error: `code failed, so wait_until was not polled: ${String(response.error ?? 'unknown error')}` });
         }
-      ]
-    };
+        codeResult = { code_result: response.result, code_output: response.output };
+      }
+      // The expression form runs first, so `return` inside a string, a comment, or
+      // a nested function stays part of the expression. Text that only loads as a
+      // block switches to the block form for the rest of the wait.
+      let form: WaitProbeForm = 'expression';
+      let probe = buildWaitProbe(condition, form);
+      let polls = 0;
+      let lastValue: string | undefined;
+      let lastError: string | undefined;
+      for (;;) {
+        signal?.throwIfAborted();
+        polls += 1;
+        try {
+          const response = await send({ code: probe }, Math.max(1_000, Math.min(10_000, deadline - Date.now())), signal);
+          const reply = response.ok === true && typeof response.result === 'string' ? response.result : undefined;
+          if (reply !== undefined && (reply.startsWith('T') || reply.startsWith('F'))) {
+            lastValue = reply.slice(1);
+            lastError = undefined;
+            if (reply.startsWith('T')) return finish({ ...codeResult, satisfied: true, value: lastValue, polls });
+          } else {
+            lastError = String(response.error ?? `unexpected eval reply: ${JSON.stringify(response)}`);
+            if (response.error === PLAYTEST_NOT_RUNNING_ERROR) {
+              return finish({ ...codeResult, satisfied: false, polls, error: `The playtest stopped while waiting: ${lastError}` });
+            }
+            if (isWaitLoadFailure(response)) {
+              if (form === 'expression' && /\breturn\b/.test(condition)) {
+                form = 'block';
+                probe = buildWaitProbe(condition, form);
+                continue;
+              }
+              return finish({ ...codeResult, satisfied: false, polls, error: `wait_until does not compile: ${lastError}` });
+            }
+            // Waiting again would only cancel the same yield again.
+            if (lastError.includes(WAIT_YIELD_ERROR)) {
+              return finish({ ...codeResult, satisfied: false, polls, value: lastValue, error: lastError });
+            }
+          }
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          if (error instanceof RoutingFailure) {
+            if (routedRole === undefined) throw error;
+            return finish({ ...codeResult, satisfied: false, polls, value: lastValue, error: `The ${routedRole} peer is gone, so wait_until cannot finish: ${error.message}` });
+          }
+          lastError = errorMessage(error);
+        }
+        if (polls >= MAX_WAIT_PROBES || Date.now() + intervalMs >= deadline) break;
+        await sleepUnlessAborted(intervalMs, signal);
+      }
+      signal?.throwIfAborted();
+      return finish({
+        ...codeResult,
+        satisfied: false,
+        polls,
+        value: lastValue,
+        lastError,
+        error: `wait_until timed out after ${timeoutS}s: the condition never became truthy.`,
+      });
+    }, signal);
   }
 
   async setNetworkProfile(profile: string, target?: string, overrides?: Record<string, unknown>, instance_id?: string) {
@@ -2060,7 +3036,7 @@ export class RobloxStudioTools {
     if (refresh) await refresh;
     const instanceId = this._resolveInstanceIdOnly(instance_id);
     const clientRoles = this._clientRolesForScope(instanceId);
-    const selectedTarget = target ?? 'client-1';
+    const selectedTarget = this._targetForInstanceId(instance_id, { requested: target, fallback: 'client-1', accepts: isClientRole });
 
     let targetRoles: string[];
     if (selectedTarget === 'all-clients') {
@@ -2139,13 +3115,13 @@ export class RobloxStudioTools {
 
     const roleEntries = await Promise.all(resolved.roles.map(async (role) => {
       const state: Record<string, unknown> = {};
-      const errors: Record<string, string> = {};
+      const errors: Record<string, { code: string; message: string }> = {};
 
       if (includeNetwork) {
         try {
           state.network = await this._executeNetworkStateOperation(resolved.instanceId, role, 'get');
         } catch (error) {
-          errors.network = errorMessage(error);
+          errors.network = codedError(error);
         }
       }
 
@@ -2158,7 +3134,7 @@ export class RobloxStudioTools {
             { includeDeviceList: false },
           );
         } catch (error) {
-          errors.deviceSimulator = errorMessage(error);
+          errors.deviceSimulator = codedError(error);
         }
       }
 
@@ -2747,7 +3723,10 @@ export class RobloxStudioTools {
           }
           const response = responseValue as Record<string, unknown>;
           if (typeof response.error === 'string') {
-            return { peerId: peer.peerId, role: peer.role, error: response.error };
+            // Broker failures carry a code in `error` and the diagnosis in `message`.
+            const error = typeof response.message === 'string' && response.message !== ''
+              ? `${response.error}: ${response.message}` : response.error;
+            return { peerId: peer.peerId, role: peer.role, error };
           }
           if (
             !Array.isArray(response.entries) ||
@@ -2841,7 +3820,6 @@ export class RobloxStudioTools {
   }
 
   async captureScriptProfiler(target?: string, request: Record<string, unknown> = {}, instance_id?: string) {
-    const targetRole = target ?? 'server';
     const data: Record<string, unknown> = { ...request };
     const outputPath = data.output_path;
     delete data.output_path;
@@ -2855,6 +3833,7 @@ export class RobloxStudioTools {
 
     const refresh = this.bridge.refreshTopologyForRouting();
     if (refresh) await refresh;
+    const targetRole = this._targetForInstanceId(instance_id, { requested: target, fallback: 'server', accepts: isRuntimeRole });
     const resolved = this.bridge.resolveTarget({ instance_id, target: targetRole });
     if (!resolved.ok) throw new RoutingFailure(resolved.error);
     if (resolved.mode !== 'single') {
@@ -2895,40 +3874,55 @@ export class RobloxStudioTools {
   }
 
   async captureMicroProfiler(target?: string, request: Record<string, unknown> = {}, instance_id?: string) {
-    const targetRole = target ?? 'server';
-    const data: Record<string, unknown> = { ...request };
-    const outputPath = data.output_path;
-    const summaryOutputPath = data.summary_output_path;
-    const baselinePath = data.baseline_path;
-    const baseline = data.baseline;
-    const baselineLabel = typeof data.baseline_label === 'string' ? data.baseline_label : undefined;
-    const currentLabel = typeof data.current_label === 'string' ? data.current_label : undefined;
-    const maxComparisonRows = typeof data.max_comparison_rows === 'number' ? data.max_comparison_rows : undefined;
-    const includeComparisonIndex = data.include_comparison_index === true;
-    delete data.output_path;
-    delete data.summary_output_path;
-    delete data.baseline_path;
-    delete data.baseline;
-    delete data.baseline_label;
-    delete data.current_label;
-    delete data.max_comparison_rows;
-    delete data.include_comparison_index;
-
+    const action = request.action ?? 'capture';
+    if (!isMicroProfilerAction(action)) {
+      throw new Error(`action must be one of ${MICRO_PROFILER_ACTIONS.join(', ')}`);
+    }
+    const outputPath = request.output_path;
+    const summaryOutputPath = request.summary_output_path;
+    const inputPath = request.input_path;
+    const baselinePath = request.baseline_path;
+    const baseline = request.baseline;
     if (outputPath !== undefined && typeof outputPath !== 'string') {
       throw new Error('output_path must be a string when provided');
     }
     if (summaryOutputPath !== undefined && typeof summaryOutputPath !== 'string') {
       throw new Error('summary_output_path must be a string when provided');
     }
-    if (outputPath) {
-      data.__mcp_include_raw_buffer = true;
+    const finish = {
+      summaryOutputPath,
+      baselinePath,
+      baseline,
+      baselineLabel: typeof request.baseline_label === 'string' ? request.baseline_label : undefined,
+      currentLabel: typeof request.current_label === 'string' ? request.current_label : undefined,
+      maxComparisonRows: typeof request.max_comparison_rows === 'number' ? request.max_comparison_rows : undefined,
+      includeComparisonIndex: request.include_comparison_index === true,
+    };
+    const analysisOptions = microProfilerAnalysisOptions(request);
+    analysisOptions.includeComparisonIndex = Boolean(summaryOutputPath || baselinePath || baseline || finish.includeComparisonIndex);
+
+    // A saved capture (an earlier capture_path, or a Studio "Dump in binary
+    // format" .gprx file) is analyzed without Studio.
+    if (action === 'analyze') {
+      if (typeof inputPath !== 'string' || inputPath === '') {
+        throw new Error('input_path is required for action="analyze": a capture_path from an earlier capture, or a MicroProfiler .gprx dump');
+      }
+      const resolvedInput = path.resolve(inputPath);
+      const bytes = await fs.promises.readFile(resolvedInput);
+      // A capture this tool saved re-analyzes over the frames it was recorded for.
+      const window = await readWindowSidecar(resolvedInput);
+      const summary = await analyzeMicroProfilerCapture(bytes, { ...analysisOptions, window });
+      summary.action = action;
+      summary.capture = { path: resolvedInput, bytes: bytes.length, source: 'file', recorded_window: window !== undefined };
+      return this._finishMicroProfilerResult(summary, finish);
     }
-    if (summaryOutputPath || baselinePath || baseline || includeComparisonIndex) {
-      data.__mcp_include_comparison_index = true;
+    if (inputPath !== undefined) {
+      throw new Error('input_path is only used with action="analyze"');
     }
 
     const refresh = this.bridge.refreshTopologyForRouting();
     if (refresh) await refresh;
+    const targetRole = this._targetForInstanceId(instance_id, { requested: target, fallback: 'server', accepts: isRuntimeRole });
     const resolved = this.bridge.resolveTarget({ instance_id, target: targetRole });
     if (!resolved.ok) throw new RoutingFailure(resolved.error);
     if (resolved.mode !== 'single') {
@@ -2939,65 +3933,193 @@ export class RobloxStudioTools {
       });
     }
 
-    data.__mcp_instance_id = resolved.targetInstanceId;
-    data.__mcp_target_role = resolved.targetRole;
-    const response = await this._requestPeer(
-      '/api/capture-micro-profiler',
-      data,
-      resolved.targetPeerId,
-    );
-
-    const body: unknown = response !== null && typeof response === 'object' && !Array.isArray(response)
-      ? { ...response, target: resolved.targetRole }
-      : response;
-
-    if (body !== null && typeof body === 'object' && !Array.isArray(body)) {
-      const mutable = body as Record<string, unknown>;
-      const rawSnapshotBase64 = mutable.raw_snapshot_base64;
-      if (typeof rawSnapshotBase64 === 'string') {
-        if (typeof outputPath === 'string' && outputPath !== '') {
-          const resolvedOutputPath = path.resolve(outputPath);
-          fs.mkdirSync(path.dirname(resolvedOutputPath), { recursive: true });
-          fs.writeFileSync(resolvedOutputPath, Buffer.from(rawSnapshotBase64, 'base64'));
-          mutable.output_path = resolvedOutputPath;
-        }
-        delete mutable.raw_snapshot_base64;
+    const role = resolved.targetRole;
+    // Every Peer of a solo playtest runs in one Studio process, and MicroProfiler
+    // records the whole process. A client there is recorded through the server
+    // Peer: the same capture, copied back directly instead of through the
+    // client broker, which a large capture can overwhelm.
+    const processPeers = this.bridge.getPeers().filter((peer) => peer.instanceId === resolved.targetInstanceId);
+    const recorder = isClientRole(role) ? processPeers.find((peer) => peer.role === 'server') : undefined;
+    const peerId = recorder?.peerId ?? resolved.targetPeerId;
+    const recordedBy = recorder?.role ?? role;
+    const processRoles = processPeers.map((peer) => peer.role).sort((a, b) => roleOrder(a) - roleOrder(b));
+    const placement: Record<string, unknown> = {
+      target: role,
+      ...(recordedBy !== role ? { recorded_by: recordedBy } : {}),
+      ...(processRoles.length > 1 ? { process_roles: processRoles } : {}),
+    };
+    const durationMs = typeof request.duration_ms === 'number' && Number.isFinite(request.duration_ms)
+      ? Math.min(MICRO_PROFILER_MAX_DURATION_MS, Math.max(MICRO_PROFILER_MIN_DURATION_MS, Math.floor(request.duration_ms)))
+      : MICRO_PROFILER_DEFAULT_DURATION_MS;
+    const pluginRequest: Record<string, unknown> = {
+      action,
+      __mcp_instance_id: resolved.targetInstanceId,
+      __mcp_target_role: role,
+    };
+    if (action === 'capture') pluginRequest.duration_ms = durationMs;
+    // Recording waits in Studio; finalizing a stream and staging it takes a few seconds more.
+    const timeoutMs = action === 'capture' ? durationMs + MICRO_PROFILER_REQUEST_MARGIN_MS : MICRO_PROFILER_REQUEST_MARGIN_MS;
+    const response = await this._requestPeer('/api/capture-micro-profiler', pluginRequest, peerId, timeoutMs);
+    if (response === null || typeof response !== 'object' || Array.isArray(response)) {
+      return { content: [{ type: 'text', text: JSON.stringify(response) }] };
+    }
+    const reply: Record<string, unknown> = { ...(response as Record<string, unknown>), ...placement };
+    if (action === 'start' || typeof reply.error === 'string') {
+      delete reply.transfer;
+      return typeof reply.error === 'string'
+        ? this._microProfilerFailure(reply, summaryOutputPath)
+        : { content: [{ type: 'text', text: JSON.stringify(reply) }] };
+    }
+    const transfer = parseCaptureTransfer(reply.transfer);
+    if (transfer === undefined) {
+      const staged = asRecord(reply.transfer)?.transfer_id;
+      if (typeof staged === 'string') {
+        await this._requestPeer('/api/micro-profiler-release', { transfer_id: staged }, peerId).catch(() => undefined);
       }
-
-      const baselineCapture = loadMicroProfilerBaseline(baseline, baselinePath);
-      if (baselineCapture) {
-        mutable.baseline_comparison = compareMicroProfilerCaptures(mutable, baselineCapture, {
-          baselineLabel,
-          currentLabel,
-          maxRows: maxComparisonRows,
-        });
-      }
-
-      if (typeof summaryOutputPath === 'string' && summaryOutputPath !== '') {
-        const resolvedSummaryPath = path.resolve(summaryOutputPath);
-        fs.mkdirSync(path.dirname(resolvedSummaryPath), { recursive: true });
-        fs.writeFileSync(resolvedSummaryPath, JSON.stringify(mutable, null, 2), 'utf8');
-        mutable.summary_output_path = resolvedSummaryPath;
-      }
-
-      if (!includeComparisonIndex) {
-        delete mutable.comparison_index;
-      }
+      return this._microProfilerFailure({
+        error: 'micro_profiler_transfer_invalid',
+        message: 'Studio finished the capture but did not stage readable capture data.',
+        ...placement,
+        recording: reply.recording,
+        transfer: reply.transfer,
+      }, summaryOutputPath);
     }
 
+    const recording = asRecord(reply.recording) ?? {};
+    let bytes: Buffer;
+    try {
+      const throughBroker = isClientRole(recordedBy);
+      bytes = await pullCapture(
+        transfer,
+        throughBroker ? CLIENT_CHUNK_BYTES : SERVER_CHUNK_BYTES,
+        (chunk) => this._requestPeer('/api/micro-profiler-read', chunk, peerId, MICRO_PROFILER_REQUEST_MARGIN_MS),
+        throughBroker ? this.captureChunkPace : undefined,
+      );
+    } catch (error) {
+      await this._requestPeer('/api/micro-profiler-release', { transfer_id: transfer.transferId }, peerId).catch(() => undefined);
+      const detail = error instanceof CaptureTransferError ? error.detail : undefined;
+      return this._microProfilerFailure({
+        error: 'micro_profiler_transfer_failed',
+        message: `The capture was recorded but could not be copied from Studio: ${error instanceof Error ? error.message : String(error)}`,
+        ...placement,
+        recording,
+        detail,
+      }, summaryOutputPath);
+    }
+
+    // A capture that cannot be saved is still analyzed; the result says why.
+    let capturePath: string | undefined;
+    let saveError: string | undefined;
+    try {
+      const target = await resolveCapturePath(typeof outputPath === 'string' ? outputPath : undefined, role);
+      capturePath = target.path;
+      await writeCaptureFile(target, bytes);
+      await writeWindowSidecar(capturePath, role, recording);
+    } catch (error) {
+      saveError = `Could not save the capture${capturePath ? ` to ${capturePath}` : ''}: ${errorMessage(error)}`;
+      capturePath = undefined;
+    }
+
+    const summary = await analyzeMicroProfilerCapture(bytes, {
+      ...analysisOptions,
+      targetRole: role,
+      window: windowFromRecording(recording),
+    });
+    summary.action = action;
+    Object.assign(summary, placement);
+    summary.capture = {
+      path: capturePath,
+      save_error: saveError,
+      bytes: bytes.length,
+      source: 'studio',
+      method: recording.method,
+      first_frame_wait_ms: recording.first_frame_wait_ms,
+      stream: recording.stream,
+      stopped_by: recording.stopped_by,
+    };
+    if (reply.capture_state !== undefined) summary.capture_state = reply.capture_state;
+    const recordingNotes = Array.isArray(recording.notes) ? recording.notes.filter((note): note is string => typeof note === 'string') : [];
+    const stream = asRecord(recording.stream);
+    const quality = asRecord(summary.data_quality);
+    if (quality) {
+      const reasons = Array.isArray(quality.partial_reasons) ? quality.partial_reasons as string[] : [];
+      if (stream?.size_limit_reached === true) reasons.push('stream_size_limit_reached');
+      if (recording.stopped_by === 'max_duration') reasons.push('recording_time_limit_reached');
+      quality.partial_reasons = reasons;
+      quality.partial = reasons.length > 0;
+      if (processRoles.length > 1) {
+        recordingNotes.push(`This Studio process runs ${processRoles.join(', ')}, and MicroProfiler records the whole process, so this capture includes the timers of every role in it${recordedBy !== role ? ` (it was recorded through the ${recordedBy} Peer)` : ''}. Label your own work with debug.profilebegin to tell roles apart, or use multiplayer_playtest for a separate process per role.`);
+      }
+      if (recordingNotes.length > 0) {
+        const notes = Array.isArray(quality.notes) ? quality.notes as string[] : [];
+        quality.notes = [...recordingNotes, ...notes];
+      }
+    }
+    return this._finishMicroProfilerResult(summary, finish);
+  }
+
+  // A result without an analysis still reaches summary_output_path, so a
+  // harness that reads the file sees why there is no analysis.
+  private _microProfilerFailure(body: Record<string, unknown>, summaryOutputPath: string | undefined) {
+    if (typeof summaryOutputPath === 'string' && summaryOutputPath !== '') {
+      const resolvedSummaryPath = path.resolve(summaryOutputPath);
+      fs.mkdirSync(path.dirname(resolvedSummaryPath), { recursive: true });
+      fs.writeFileSync(resolvedSummaryPath, JSON.stringify(body, null, 2), 'utf8');
+      body.summary_output_path = resolvedSummaryPath;
+    }
     return { content: [{ type: 'text', text: JSON.stringify(body) }] };
+  }
+
+  private _finishMicroProfilerResult(
+    summary: Record<string, unknown>,
+    options: {
+      summaryOutputPath?: string;
+      baselinePath?: unknown;
+      baseline?: unknown;
+      baselineLabel?: string;
+      currentLabel?: string;
+      maxComparisonRows?: number;
+      includeComparisonIndex: boolean;
+    },
+  ) {
+    // Re-analysis suggestions read the capture this result came from.
+    const capturePath = asRecord(summary.capture)?.path;
+    if (typeof capturePath === 'string') {
+      for (const recommendation of asRows(summary.recommended_tools)) {
+        const args = asRecord(recommendation.arguments);
+        if (recommendation.tool === 'capture_micro_profiler' && args?.action === 'analyze') args.input_path = capturePath;
+      }
+    }
+    const baselineCapture = loadMicroProfilerBaseline(options.baseline, options.baselinePath);
+    if (baselineCapture) {
+      summary.baseline_comparison = compareMicroProfilerCaptures(summary, baselineCapture, {
+        baselineLabel: options.baselineLabel,
+        currentLabel: options.currentLabel,
+        maxRows: options.maxComparisonRows,
+      });
+    }
+    if (typeof options.summaryOutputPath === 'string' && options.summaryOutputPath !== '') {
+      const resolvedSummaryPath = path.resolve(options.summaryOutputPath);
+      fs.mkdirSync(path.dirname(resolvedSummaryPath), { recursive: true });
+      fs.writeFileSync(resolvedSummaryPath, JSON.stringify(summary, null, 2), 'utf8');
+      summary.summary_output_path = resolvedSummaryPath;
+    }
+    if (!options.includeComparisonIndex) {
+      delete summary.comparison_index;
+    }
+    return { content: [{ type: 'text', text: JSON.stringify(summary) }] };
   }
 
   async breakpoints(action: string, request: Record<string, unknown> = {}, target?: string, instance_id?: string) {
     if (!action || typeof action !== 'string') {
       throw new Error('breakpoints requires action=set|remove|clear|list');
     }
-    const targetRole = target ?? 'edit';
     const data: Record<string, unknown> = { ...request, action };
     delete data.target;
     delete data.instance_id;
     const refresh = this.bridge.refreshTopologyForRouting();
     if (refresh) await refresh;
+    const targetRole = this._targetForInstanceId(instance_id, { requested: target, fallback: 'edit', accepts: isRuntimeRole });
     const resolved = this.bridge.resolveTarget({ instance_id, target: targetRole });
     if (!resolved.ok) throw new RoutingFailure(resolved.error);
     if (resolved.mode !== 'single') {
@@ -3040,7 +4162,10 @@ export class RobloxStudioTools {
   }
 
 
-  private _matchesManagedLaunch(record: ManagedStudioInstance, instance: PublicStudioPeer): boolean {
+  private _matchesManagedLaunch(
+    record: ManagedStudioInstance,
+    instance: Pick<PublicStudioPeer, 'placeId' | 'placeName' | 'dataModelName'>,
+  ): boolean {
     if (record.source === 'published_place') {
       return record.placeId !== undefined && instance.placeId === record.placeId;
     }
@@ -3100,6 +4225,17 @@ export class RobloxStudioTools {
     return undefined;
   }
 
+  // The instance manager only knows the plugin never registered; a version
+  // rejection recorded during the launch window is the actionable cause.
+  private _managedFailureReason(record: ManagedStudioInstance): string | undefined {
+    if (record.failureReason !== PLUGIN_CONNECTION_TIMEOUT_REASON) return record.failureReason;
+    const rejection = this.bridge.getVersionRejections()
+      .filter((candidate) => candidate.role === 'edit' && candidate.rejectedAt >= record.launchedAt - 1000)
+      .filter((candidate) => this._matchesManagedLaunch(record, candidate))
+      .at(-1);
+    return rejection ? `Studio connected but was rejected: ${rejection.hint}` : record.failureReason;
+  }
+
   private _managedStatus(record: ManagedStudioInstance): Record<string, unknown> {
     const connected = record.instanceId
       ? this.bridge.getPublicPeers().filter((peer) => peer.instanceId === record.instanceId)
@@ -3139,7 +4275,7 @@ export class RobloxStudioTools {
       failed_at: record.failedAt ? new Date(record.failedAt).toISOString() : undefined,
       exited_at: record.exitedAt ? new Date(record.exitedAt).toISOString() : undefined,
       exit_code: record.exitCode,
-      failure_reason: record.failureReason,
+      failure_reason: this._managedFailureReason(record),
       connected: connected.length > 0,
       roles: connected.map((instance) => instance.role).sort(),
     };
@@ -3401,7 +4537,7 @@ export class RobloxStudioTools {
     const connected = await this._waitForManagedEditConnection(record, beforeKeys, timeoutMs);
     if (!connected) {
       if (record.state === 'launching') {
-        await this.instanceManager.markFailed(record, 'Studio launched, but the MCP plugin did not connect before timeout.');
+        await this.instanceManager.markFailed(record, PLUGIN_CONNECTION_TIMEOUT_REASON);
       }
       if (record.closedAt === undefined) {
         try {
@@ -3412,7 +4548,7 @@ export class RobloxStudioTools {
       }
       return this._textResult({
         ...this._managedStatus(record),
-        error: record.failureReason ?? 'Studio launched, but the MCP plugin did not connect before timeout.',
+        error: this._managedFailureReason(record) ?? PLUGIN_CONNECTION_TIMEOUT_REASON,
       });
     }
 
@@ -3425,7 +4561,14 @@ export class RobloxStudioTools {
     });
   }
 
-  async soloPlaytest(action: string, mode?: string, timeout?: number, instance_id?: string) {
+  async soloPlaytest(
+    action: string,
+    mode?: string,
+    timeout?: number,
+    instance_id?: string,
+    ready_timeout_s?: number,
+    signal?: AbortSignal,
+  ) {
     if (action !== 'start' && action !== 'stop' && action !== 'status') {
       throw new Error('solo_playtest requires action=start|stop|status');
     }
@@ -3444,52 +4587,72 @@ export class RobloxStudioTools {
     }
 
     if (action === 'start') {
-      if (mode !== 'play' && mode !== 'run') {
-        throw new Error('solo_playtest action=start requires mode=play|run');
+      const startMode = mode ?? 'play';
+      if (startMode !== 'play' && startMode !== 'run') {
+        throw new Error('solo_playtest mode must be play or run (default play)');
       }
-      const body = this._parseTextResult(await this.startPlaytest(mode, undefined, instance_id, timeout));
-      if (body.success === true && body.runtimeReady !== false) {
+      // The defaulted mode and the effective readiness timeout key the job, so two
+      // different starts never join one another.
+      const readyTimeoutS = ready_timeout_s ?? timeout;
+      return this._withinResponseBudget('solo_playtest', action, [instance_id, startMode, readyTimeoutS], async (jobSignal) => {
+        const body = this._parseTextResult(await this.startPlaytest(startMode, undefined, instance_id, readyTimeoutS, jobSignal));
+        if (body.success === true && body.runtimeReady !== false) {
+          return this._textResult({
+            success: true,
+            action,
+            mode: startMode,
+            message: 'Playtest started; every runtime peer answered an eval.',
+            roles: Array.isArray(body.roles) ? body.roles : undefined,
+            targets: body.targets,
+            elapsedMs: body.elapsedMs,
+          });
+        }
+        return this._textResult({
+          // Keep lifecycle diagnostics on failures; only successful responses are brief.
+          ...body,
+          success: false,
+          action,
+          mode: startMode,
+          error: body.error ?? 'start_failed',
+          message: body.success !== true
+            ? body.message ?? 'Playtest did not start.'
+            : Array.isArray(body.disconnected)
+              ? `Playtest started, but ${body.disconnected.join(', ')} disconnected before answering an eval.`
+              : 'Playtest did not become ready before ready_timeout_s.',
+          roles: Array.isArray(body.roles) ? body.roles : undefined,
+        });
+      }, signal);
+    }
+
+    return this._withinResponseBudget('solo_playtest', action, [instance_id, timeout], async () => {
+      const body = this._parseTextResult(await this.stopPlaytest(instance_id, timeout));
+      if (body.success === true && body.runtimeStopped !== false) {
         return this._textResult({
           success: true,
           action,
-          message: 'Playtest started.',
-          roles: Array.isArray(body.roles) ? body.roles : undefined,
+          message: 'Playtest stopped.',
         });
       }
       return this._textResult({
-        // Keep lifecycle diagnostics on failures; only successful responses are brief.
         ...body,
         success: false,
         action,
-        error: body.error ?? 'start_failed',
-        message: body.success === true
-          ? 'Playtest did not become ready before timeout.'
-          : body.message ?? 'Playtest did not start.',
+        error: body.error ?? 'stop_failed',
+        message: body.message ?? 'Playtest did not stop.',
         roles: Array.isArray(body.roles) ? body.roles : undefined,
+        requiresBuiltInMcp: body.requiresBuiltInMcp === true ? true : undefined,
+        recoveryHint: typeof body.recoveryHint === 'string' ? body.recoveryHint : undefined,
       });
-    }
-
-    const body = this._parseTextResult(await this.stopPlaytest(instance_id, timeout));
-    if (body.success === true && body.runtimeStopped !== false) {
-      return this._textResult({
-        success: true,
-        action,
-        message: 'Playtest stopped.',
-      });
-    }
-    return this._textResult({
-      ...body,
-      success: false,
-      action,
-      error: body.error ?? 'stop_failed',
-      message: body.message ?? 'Playtest did not stop.',
-      roles: Array.isArray(body.roles) ? body.roles : undefined,
-      requiresBuiltInMcp: body.requiresBuiltInMcp === true ? true : undefined,
-      recoveryHint: typeof body.recoveryHint === 'string' ? body.recoveryHint : undefined,
     });
   }
 
-  async startPlaytest(mode: string, numPlayers?: number, instance_id?: string, timeout = 60) {
+  async startPlaytest(
+    mode: string,
+    numPlayers?: number,
+    instance_id?: string,
+    timeout = DEFAULT_PLAYTEST_READY_TIMEOUT_S,
+    signal?: AbortSignal,
+  ) {
     if (mode !== 'play' && mode !== 'run') {
       throw new Error('mode must be "play" or "run"');
     }
@@ -3528,19 +4691,42 @@ export class RobloxStudioTools {
       };
     }
     const response = await this._requestPeer('/api/start-playtest', data, resolved.targetPeerId);
-    let wait: { ok: boolean; roles: string[]; timedOut: boolean } | undefined;
+    let wait: { ok: boolean; roles: string[]; timedOut: boolean; studioError?: string } | undefined;
+    let readiness: RuntimeEvalReadiness | undefined;
     if (response?.success === true) {
       const requiredRoles = mode === 'play' ? ['server', 'client-1'] : ['server'];
-      wait = await this._waitForRuntimeRolesFresh(resolved.targetInstanceId, startedAt, requiredRoles, timeout);
+      // Older plugins do not return a testId; they keep the readiness-only wait.
+      const soloStart = typeof response.testId === 'string'
+        ? { editPeerId: resolved.targetPeerId, testId: response.testId }
+        : undefined;
+      wait = await this._waitForRuntimeRolesFresh(resolved.targetInstanceId, startedAt, requiredRoles, timeout, soloStart, signal);
+      if (wait.ok) readiness = await this._waitForRuntimeEval(resolved.targetInstanceId, startedAt + timeout * 1000, signal);
     }
-    const body = wait
+    const body = wait?.studioError !== undefined
       ? {
         ...response,
-        runtimeReady: wait.ok,
-        timedOut: wait.timedOut,
+        ...describePlaytestStartFailure(wait.studioError, 'playtest'),
+        success: false,
+        runtimeReady: false,
+        timedOut: false,
         roles: wait.roles,
+        elapsedMs: Date.now() - startedAt,
       }
-      : response;
+      : wait
+        ? {
+          ...response,
+          runtimeReady: wait.ok && readiness?.ready === true,
+          timedOut: wait.timedOut || (readiness?.ready === false && readiness.disconnected.length === 0),
+          // Peers can leave during the eval wait; report the scope as it is now.
+          roles: readiness ? this._rolesForScope(resolved.targetInstanceId) : wait.roles,
+          targets: readiness?.targets,
+          notReady: readiness?.ready === false ? readiness.notReady : undefined,
+          ...(readiness?.ready === false
+            ? runtimeEvalFailure(readiness, this._runtimeTargetsForScope(resolved.targetInstanceId).length > 0, 'stop')
+            : {}),
+          elapsedMs: Date.now() - startedAt,
+        }
+        : response;
     return {
       content: [
         {
@@ -3618,6 +4804,68 @@ export class RobloxStudioTools {
     };
   }
 
+  // The client Peers the server plugin still brokers, or undefined from a plugin
+  // that does not report them.
+  private _brokeredClients(serverState: unknown) {
+    if (serverState === null || typeof serverState !== 'object' || !('clients' in serverState)) return undefined;
+    const clients = serverState.clients;
+    if (!Array.isArray(clients)) return undefined;
+    return clients.flatMap((client: unknown) => {
+      if (client === null || typeof client !== 'object' || !('peerId' in client) || typeof client.peerId !== 'string') return [];
+      return [{
+        peerId: client.peerId,
+        role: 'role' in client && typeof client.role === 'string' ? client.role : undefined,
+        playerPresent: !('playerPresent' in client) || client.playerPresent !== false,
+        heartbeatAgeMs: 'heartbeatAgeMs' in client && typeof client.heartbeatAgeMs === 'number' ? client.heartbeatAgeMs : undefined,
+      }];
+    });
+  }
+
+  // The server stops brokering a client as soon as its Player leaves, but the
+  // proxy's disconnect notice can lag or be lost, and the Peer would then linger
+  // until expiry. Drop such clients now. A client that registered after the state
+  // request began can be missing from that snapshot while it joins, so only
+  // clients connected before it count.
+  private async _pruneDepartedClients(
+    instanceId: string,
+    serverState: StudioToolResponse | undefined,
+    requestedAt: number,
+  ): Promise<string[]> {
+    const clients = this._brokeredClients(serverState);
+    const server = this._peerForRoleInScope(instanceId, 'server');
+    if (!clients || !server) return [];
+    const brokered = new Set(clients.filter((client) => client.playerPresent).map((client) => client.peerId));
+    const departed = this.bridge.getPeersInScope(instanceId).filter((peer) =>
+      isClientRole(peer.role) &&
+      peer.transportPeerId === server.transportPeerId &&
+      peer.instanceId !== server.instanceId &&
+      peer.connectedAt < requestedAt &&
+      !brokered.has(peer.peerId));
+    for (const peer of departed) await this.bridge.unregisterInstanceIdEverywhere(peer.instanceId);
+    return departed.map((peer) => peer.peerId);
+  }
+
+  // After a failed leave request, asks the server whether the client's Player is
+  // still there; if not, forgets the client so the role does not linger.
+  private async _clientAlreadyLeft(scopeInstanceId: string, clientPeerId: string): Promise<boolean> {
+    const refresh = this.bridge.refreshTopologyForRouting();
+    if (refresh) await refresh;
+    const peer = this.bridge.getPeersInScope(scopeInstanceId).find((candidate) => candidate.peerId === clientPeerId);
+    if (!peer) return true;
+    const server = this._peerForRoleInScope(scopeInstanceId, 'server');
+    if (!server || server.instanceId === peer.instanceId || server.transportPeerId !== peer.transportPeerId) return false;
+    let serverState: StudioToolResponse;
+    try {
+      serverState = await this._requestPeer('/api/multiplayer-test-state', {}, server.peerId, 5000);
+    } catch {
+      return false;
+    }
+    const clients = this._brokeredClients(serverState);
+    if (!clients || clients.some((entry) => entry.peerId === clientPeerId && entry.playerPresent)) return false;
+    await this.bridge.unregisterInstanceIdEverywhere(peer.instanceId);
+    return true;
+  }
+
   private async _buildMultiplayerState(instanceId: string): Promise<Record<string, unknown>> {
     const refresh = this.bridge.refreshTopologyForRouting();
     if (refresh) await refresh;
@@ -3651,11 +4899,18 @@ export class RobloxStudioTools {
     }
 
     if (server) {
+      const requestedAt = Date.now();
       try {
         serverState = await this._request('/api/multiplayer-test-state', {}, instanceId, 'server');
         body.server = serverState;
       } catch (err) {
         body.server = { error: err instanceof Error ? err.message : String(err) };
+      }
+      const departed = await this._pruneDepartedClients(instanceId, serverState, requestedAt);
+      if (departed.length > 0) {
+        const remaining = peers.filter((peer) => !departed.includes(peer.peerId));
+        body.peers = remaining;
+        body.peerCount = remaining.length;
       }
     }
 
@@ -3693,6 +4948,99 @@ export class RobloxStudioTools {
     return false;
   }
 
+  // The edit Studio behind a scope, as the instance manager identifies its process.
+  private _editInstanceForScope(instanceId: string) {
+    return this.bridge.getPeersInScope(instanceId).find((peer) => peer.role === 'edit');
+  }
+
+  private async _listTestWindows(instanceId: string): Promise<PlaytestProcessListing> {
+    const edit = this._editInstanceForScope(instanceId);
+    if (!edit) return { status: 'unavailable', reason: 'The edit Studio is not connected.' };
+    return this.instanceManager.listPlaytestProcesses(edit);
+  }
+
+  /**
+   * Closes every test window (Server and clients) of the edit Studio behind
+   * `instanceId`, whether or not its plugin ever connected. Windows still get
+   * `graceMs` to exit on their own first, as they do after EndTest.
+   */
+  private async _closeTestWindows(instanceId: string, graceMs: number): Promise<TestWindowCleanup> {
+    let listing = await this._listTestWindows(instanceId);
+    if (listing.status === 'unavailable') return { tracked: false, reason: listing.reason };
+    if (listing.status === 'error') return { tracked: true, found: 0, closed: 0, remaining: 0, listingFailed: true, error: listing.error };
+    const found = listing.processes.length;
+    const graceDeadline = Date.now() + graceMs;
+    while (listing.status === 'ok' && listing.processes.length > 0 && Date.now() < graceDeadline) {
+      await sleep(Math.min(500, Math.max(1, graceDeadline - Date.now())));
+      listing = await this._listTestWindows(instanceId);
+    }
+    if (listing.status === 'unavailable') return { tracked: false, reason: listing.reason };
+    if (listing.status === 'error') return { tracked: true, found, closed: 0, remaining: 0, listingFailed: true, error: listing.error };
+    if (listing.processes.length === 0) return { tracked: true, found, closed: 0, remaining: 0 };
+    const result = await this.instanceManager.closePlaytestProcesses(listing.processes);
+    return {
+      tracked: true,
+      found,
+      closed: result.closed.length,
+      remaining: result.remaining.length,
+      ...(result.error ? { error: result.error } : {}),
+    };
+  }
+
+  // The edit plugin's multiplayer session; empty when it cannot answer.
+  private async _multiplayerEditSession(instanceId: string): Promise<{ phase?: string; testId?: string }> {
+    if (!this._rolesForScope(instanceId).includes('edit')) return {};
+    try {
+      const editState = await this._request('/api/multiplayer-test-state', {}, instanceId, 'edit', 2000);
+      const session = editState?.session;
+      return {
+        phase: typeof session?.phase === 'string' ? session.phase : undefined,
+        testId: typeof session?.testId === 'string' ? session.testId : undefined,
+      };
+    } catch {
+      return {};
+    }
+  }
+
+  /**
+   * Closes the test windows of a playtest whose plugins are gone, and confirms
+   * the teardown only when none remain and Studio no longer reports that test
+   * starting or running. Studio can open the windows seconds after its start
+   * call, so while it still reports the test running this keeps closing new
+   * ones until `timeoutSec`. Studio runs one test at a time: once it reports a
+   * different test (`testId`, by default the one running at the first check),
+   * that test's windows are someone else's and are left alone.
+   * Without process tracking, only the phase counts.
+   */
+  private async _endTestWindows(
+    instanceId: string,
+    timeoutSec: number,
+    graceMs: number,
+    ownTestId?: string,
+  ): Promise<{ cleanup: TestWindowCleanup; confirmed: boolean; editPhase?: string }> {
+    const deadline = Date.now() + timeoutSec * 1000;
+    let found = 0;
+    let closed = 0;
+    let grace = graceMs;
+    let session = await this._multiplayerEditSession(instanceId);
+    const testId = ownTestId ?? session.testId;
+    const anotherTest = () => isActiveMultiplayerPhase(session.phase) && testId !== undefined && session.testId !== testId;
+    if (anotherTest()) return { cleanup: { tracked: true, found, closed, remaining: 0 }, confirmed: true, editPhase: session.phase };
+    for (;;) {
+      const cleanup = await this._closeTestWindows(instanceId, grace);
+      grace = 0;
+      session = await this._multiplayerEditSession(instanceId);
+      const over = !isActiveMultiplayerPhase(session.phase) || anotherTest();
+      if (!cleanup.tracked) return { cleanup, confirmed: over, editPhase: session.phase };
+      found += cleanup.found;
+      closed += cleanup.closed;
+      const total: TestWindowCleanup = { ...cleanup, found, closed };
+      if (cleanup.listingFailed || cleanup.remaining > 0) return { cleanup: total, confirmed: false, editPhase: session.phase };
+      if (over || Date.now() >= deadline) return { cleanup: total, confirmed: over, editPhase: session.phase };
+      await sleep(Math.min(1000, Math.max(1, deadline - Date.now())));
+    }
+  }
+
   private async _isMultiplayerTestRunning(instanceId: string): Promise<boolean> {
     const refresh = this.bridge.refreshTopologyForRouting();
     if (refresh) await refresh;
@@ -3706,7 +5054,8 @@ export class RobloxStudioTools {
     clientCount: number,
     timeoutSec = 30,
     connectedAfter?: number,
-  ): Promise<{ ok: boolean; roles: string[]; timedOut: boolean; phase?: string; error?: unknown }> {
+    signal?: AbortSignal,
+  ): Promise<MultiplayerStartWait> {
     const deadline = Date.now() + timeoutSec * 1000;
     let lastPhase: string | undefined;
     while (Date.now() < deadline) {
@@ -3717,7 +5066,7 @@ export class RobloxStudioTools {
           const freshRoles = new Set(peers.filter((peer) => peer.connectedAt >= connectedAfter).map((peer) => peer.role));
           const freshClientCount = [...freshRoles].filter((role) => /^client-\d+$/.test(role)).length;
           if (!freshRoles.has('server') || freshClientCount !== clientCount) {
-            await sleep(250);
+            await sleep(250, signal);
             continue;
           }
         }
@@ -3725,7 +5074,7 @@ export class RobloxStudioTools {
       }
       try {
         const remainingMs = Math.max(1, Math.min(1000, deadline - Date.now()));
-        const editState = await this._request('/api/multiplayer-test-state', {}, instanceId, 'edit', remainingMs);
+        const editState = await this._request('/api/multiplayer-test-state', {}, instanceId, 'edit', remainingMs, signal);
         const session = editState?.session;
         if (typeof session?.phase === 'string') {
           lastPhase = session.phase;
@@ -3736,7 +5085,7 @@ export class RobloxStudioTools {
       } catch {
         // Keep waiting; normal startup is driven by runtime peers registering.
       }
-      await sleep(250);
+      await sleep(250, signal);
     }
     return { ok: false, roles: this._rolesForScope(instanceId), timedOut: true, phase: lastPhase };
   }
@@ -3749,6 +5098,8 @@ export class RobloxStudioTools {
     value?: unknown,
     timeout?: number,
     instance_id?: string,
+    ready_timeout_s?: number,
+    signal?: AbortSignal,
   ) {
     if (
       action !== 'start' &&
@@ -3763,19 +5114,41 @@ export class RobloxStudioTools {
     const briefState = async (instanceId?: string) => {
       const refresh = this.bridge.refreshTopologyForRouting();
       if (refresh) await refresh;
-      const state = await this._buildMultiplayerState(this._resolveInstanceIdOnly(instanceId));
+      const scopeInstanceId = this._resolveInstanceIdOnly(instanceId);
+      const state = await this._buildMultiplayerState(scopeInstanceId);
       const roles = Array.isArray(state.peers)
         ? state.peers.flatMap((peer) =>
             peer !== null && typeof peer === 'object' && 'role' in peer && typeof peer.role === 'string'
               ? [peer.role]
               : [])
         : [];
+      // The server reports each client's bridge heartbeat age; a silent bridge
+      // usually means the client's Studio process is gone, while its Player
+      // stays on the server until the engine's connection timeout.
+      const unresponsiveClients = (this._brokeredClients(state.server) ?? []).flatMap((client) =>
+        client.playerPresent && client.role !== undefined && roles.includes(client.role) &&
+        (client.heartbeatAgeMs ?? 0) > CLIENT_BRIDGE_STALE_MS
+          ? [client.role]
+          : []);
+      // Windows by process: one whose plugin is loading, or never connected, has no role.
+      const testWindows = await this._listTestWindows(scopeInstanceId);
+      const windowCount = testWindows.status === 'ok' ? testWindows.processes.length : 0;
+      const unanswered = windowCount - roles.filter((role) => role === 'server' || /^client-\d+$/.test(role)).length;
       return {
         phase: state.phase,
         multiplayerGroupId: typeof state.multiplayerGroupId === 'string' ? state.multiplayerGroupId : undefined,
         roles,
         playerCount: typeof state.playerCount === 'number' ? state.playerCount : undefined,
         error: typeof state.error === 'string' ? state.error : undefined,
+        ...(unresponsiveClients.length > 0 ? {
+          unresponsiveClients,
+          hint: 'These clients\' MCP bridges sent no heartbeat for over 10 s: their Studio process may have exited or be frozen. leave_client removes them.',
+        } : {}),
+        ...(windowCount > 0 ? { testWindows: windowCount } : {}),
+        ...(unanswered > 0 ? {
+          unansweredTestWindows: unanswered,
+          testWindowHint: 'Test windows are running without a connected MCP plugin (still loading, or never connected). end closes them.',
+        } : {}),
       };
     };
 
@@ -3787,8 +5160,27 @@ export class RobloxStudioTools {
       });
     }
 
+    return this._withinResponseBudget(
+      'multiplayer_playtest', action, [instance_id, numPlayers, target, testArgs, value, timeout, ready_timeout_s],
+      (jobSignal) => this._multiplayerPlaytestAction(action, numPlayers, target, testArgs, value, timeout, instance_id, ready_timeout_s, jobSignal),
+      signal,
+    );
+  }
+
+  // start, add_players, leave_client and end, run under the response budget.
+  private async _multiplayerPlaytestAction(
+    action: string,
+    numPlayers: number | undefined,
+    target: string | undefined,
+    testArgs: unknown,
+    value: unknown,
+    timeout: number | undefined,
+    instance_id: string | undefined,
+    ready_timeout_s: number | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<ToolCallResult> {
     if (action === 'start') {
-      const body = this._parseTextResult(await this.multiplayerTestStart(numPlayers as number, testArgs, timeout, instance_id));
+      const body = this._parseTextResult(await this.multiplayerTestStart(numPlayers as number, testArgs, ready_timeout_s ?? timeout, instance_id, signal));
       const stateValue = body.state;
       const state: Record<string, unknown> = stateValue !== null && typeof stateValue === 'object' && !Array.isArray(stateValue)
         ? { ...stateValue }
@@ -3806,10 +5198,12 @@ export class RobloxStudioTools {
       return this._textResult(launched ? {
         success: true,
         action,
-        message: 'Multiplayer playtest started.',
+        message: 'Multiplayer playtest started; every runtime peer answered an eval.',
         multiplayerGroupId,
         roles: Array.isArray(body.roles) ? body.roles : undefined,
+        targets: body.targets,
         playerCount: typeof state.playerCount === 'number' ? state.playerCount : undefined,
+        elapsedMs: body.elapsedMs,
       } : {
         success: false,
         action,
@@ -3819,6 +5213,18 @@ export class RobloxStudioTools {
           : body.message ?? 'Multiplayer playtest did not start.',
         multiplayerGroupId,
         roles: Array.isArray(body.roles) ? body.roles : undefined,
+        notReady: body.notReady,
+        running: typeof body.running === 'boolean' ? body.running : undefined,
+        elapsedMs: body.elapsedMs,
+        studioError: typeof body.studioError === 'string' ? body.studioError : undefined,
+        recoveryHint: typeof body.recoveryHint === 'string' ? body.recoveryHint : undefined,
+        teardownConfirmed: typeof body.teardownConfirmed === 'boolean' ? body.teardownConfirmed : undefined,
+        closedTestWindows: typeof body.closedTestWindows === 'number' ? body.closedTestWindows : undefined,
+        remainingTestWindows: typeof body.remainingTestWindows === 'number' ? body.remainingTestWindows : undefined,
+        testWindowError: typeof body.testWindowError === 'string' ? body.testWindowError : undefined,
+        teardownError: typeof body.teardownError === 'string' ? body.teardownError : undefined,
+        testWindows: typeof body.testWindows === 'number' ? body.testWindows : undefined,
+        editPhase: typeof body.editPhase === 'string' ? body.editPhase : undefined,
       });
     }
 
@@ -3847,11 +5253,13 @@ export class RobloxStudioTools {
     }
 
     if (action === 'leave_client') {
-      const body = this._parseTextResult(await this.multiplayerTestLeaveClient(target ?? 'client-1', timeout, instance_id));
+      const body = this._parseTextResult(await this.multiplayerTestLeaveClient(target, timeout, instance_id));
       return this._textResult(body.success === true && body.left === true ? {
         success: true,
         action,
-        message: 'Client left.',
+        message: typeof body.message === 'string' && (body.alreadyLeft === true || body.removedByServer === true)
+          ? body.message
+          : 'Client left.',
         roles: Array.isArray(body.roles) ? body.roles : undefined,
       } : {
         success: false,
@@ -3866,16 +5274,30 @@ export class RobloxStudioTools {
     const multiplayerGroupId = typeof body.multiplayerGroupId === 'string'
       ? body.multiplayerGroupId
       : undefined;
+    const closedTestWindows = typeof body.closedTestWindows === 'number' ? body.closedTestWindows : undefined;
+    const remainingTestWindows = typeof body.remainingTestWindows === 'number' ? body.remainingTestWindows : undefined;
+    const editPhase = typeof body.editPhase === 'string' ? body.editPhase : undefined;
     return this._textResult(body.success === true && body.ended === true ? {
       success: true,
       action,
       multiplayerGroupId,
       message: body.alreadyEnded === true
         ? 'Multiplayer playtest already ended.'
-        : (body.teardownConfirmed === false
-          ? 'Multiplayer playtest end requested; teardown still in progress. Use multiplayer_playtest action="status" to confirm.'
-          : 'Multiplayer playtest ended.'),
+        : remainingTestWindows !== undefined
+          ? `Multiplayer playtest end requested, but ${remainingTestWindows} test window(s) are still running.`
+          : body.teardownConfirmed === false
+            ? (editPhase === 'starting' || editPhase === 'running'
+              ? 'Studio still reports a multiplayer test in progress, but no server or client plugin answered; its windows may still be opening. Call end again, or close its Server and client windows in Studio.'
+              : 'Multiplayer playtest end requested; teardown still in progress. Use multiplayer_playtest action="status" to confirm.')
+            : closedTestWindows !== undefined
+              ? `Multiplayer playtest ended; closed ${closedTestWindows} test window(s) that were still running.`
+              : 'Multiplayer playtest ended.',
       teardownConfirmed: body.teardownConfirmed === true,
+      closedTestWindows,
+      remainingTestWindows,
+      testWindowError: typeof body.testWindowError === 'string' ? body.testWindowError : undefined,
+      editPhase: body.teardownConfirmed === false ? editPhase : undefined,
+      testWindowTracking: typeof body.testWindowTracking === 'string' ? body.testWindowTracking : undefined,
     } : {
       success: false,
       action,
@@ -3887,7 +5309,7 @@ export class RobloxStudioTools {
     });
   }
 
-  async multiplayerTestStart(numPlayers: number, testArgs?: unknown, timeout?: number, instance_id?: string) {
+  async multiplayerTestStart(numPlayers: number, testArgs?: unknown, timeout?: number, instance_id?: string, signal?: AbortSignal) {
     if (!Number.isInteger(numPlayers) || numPlayers < 1 || numPlayers > 8) {
       throw new Error('numPlayers must be an integer from 1 to 8');
     }
@@ -3908,6 +5330,24 @@ export class RobloxStudioTools {
       });
     }
 
+    // Test windows with no connected plugin: left by an earlier start, opened
+    // outside MCP, or another caller's start still loading. Studio runs one
+    // test at a time, so say so rather than close windows that may not be ours.
+    const staleListing = await this._listTestWindows(editTarget.instanceId);
+    if (staleListing.status === 'ok' && staleListing.processes.length > 0) {
+      const { phase } = await this._multiplayerEditSession(editTarget.instanceId);
+      return this._textResult({
+        success: false,
+        error: 'stale_test_windows',
+        message: isActiveMultiplayerPhase(phase)
+          ? `Studio is still starting a multiplayer test: ${staleListing.processes.length} test window(s) are open and no plugin has connected yet. Wait for it, or end it with multiplayer_playtest action="end".`
+          : `${staleListing.processes.length} test window(s) of this Studio are running without a connected MCP plugin. Close them with multiplayer_playtest action="end", then start again.`,
+        testWindows: staleListing.processes.length,
+        editPhase: phase,
+        roles: this._rolesForScope(editTarget.instanceId),
+      });
+    }
+
     const startedAt = Date.now();
     const response = await this._requestPeer(
       '/api/multiplayer-test-start',
@@ -3924,13 +5364,39 @@ export class RobloxStudioTools {
     }
 
     await this.bridge.createMultiplayerGroupEverywhere(groupId, editTarget.instanceId);
-    const wait = await this._waitForMultiplayerStart(editTarget.instanceId, numPlayers, timeout ?? 60, startedAt);
+    const readyTimeoutS = timeout ?? DEFAULT_PLAYTEST_READY_TIMEOUT_S;
+    let wait: MultiplayerStartWait;
+    let readiness: RuntimeEvalReadiness | undefined;
+    try {
+      wait = await this._waitForMultiplayerStart(editTarget.instanceId, numPlayers, readyTimeoutS, startedAt, signal);
+      readiness = wait.ok
+        ? await this._waitForRuntimeEval(editTarget.instanceId, startedAt + readyTimeoutS * 1000, signal)
+        : undefined;
+    } catch (error) {
+      // A cancelled start leaves nobody to end the playtest it began.
+      await this._teardownFailedStart(editTarget.instanceId, groupId);
+      throw error;
+    }
     const launched = wait.ok;
+    // Peers that never all registered leave a playtest nobody is told is
+    // running; end it and close its windows, including ones still opening.
+    // A start Studio refused opened no window: any open ones are another test's.
+    const startTeardown = wait.ok || wait.phase === 'failed'
+      ? undefined
+      : await this._teardownFailedStart(editTarget.instanceId, groupId);
     const state = await this._buildMultiplayerState(editTarget.instanceId);
-    const success = wait.ok;
+    const success = wait.ok && readiness?.ready === true;
     const runtimeStillConnected = this._runtimeTargetsForScope(editTarget.instanceId).length > 0;
     const definitelyFailed = state.phase === 'failed' && !runtimeStillConnected;
     if (definitelyFailed) await this.bridge.removeMultiplayerGroupEverywhere(groupId);
+    // Studio refused the start (its async call failed); keep its error rather than blame peer detection.
+    const startFailure = !success && wait.phase === 'failed'
+      ? describePlaytestStartFailure(
+        typeof wait.error === 'string' ? wait.error : String(wait.error ?? 'unknown error'),
+        'multiplayer playtest',
+      )
+      : undefined;
+    const evalFailure = readiness?.ready === false ? runtimeEvalFailure(readiness, runtimeStillConnected, 'end') : undefined;
     return {
       content: [{
         type: 'text',
@@ -3938,20 +5404,72 @@ export class RobloxStudioTools {
           ...response,
           multiplayerGroupId: groupId,
           success,
-          ready: wait.ok,
+          ready: success,
           launched,
           startRequested: true,
-          timedOut: wait.timedOut,
+          timedOut: wait.timedOut || (readiness?.ready === false && readiness.disconnected.length === 0),
           wait,
-          roles: wait.roles,
+          // Peers can leave during the eval wait; report the scope as it is now.
+          roles: readiness ? this._rolesForScope(editTarget.instanceId) : wait.roles,
+          targets: readiness?.targets,
+          notReady: readiness?.ready === false ? readiness.notReady : undefined,
+          running: evalFailure?.running,
+          disconnected: evalFailure?.disconnected,
           state,
-          error: success ? undefined : wait.error ?? 'multiplayer_start_not_detected',
+          error: success
+            ? undefined
+            : startFailure?.error ?? (readiness?.ready === false ? 'runtime_eval_not_ready' : wait.error ?? 'multiplayer_start_not_detected'),
           message: success
-            ? 'Multiplayer Studio test started and runtime peers detected.'
-            : 'Multiplayer Studio test start was requested, but MCP did not detect the required server/client peers before timeout.',
+            ? 'Multiplayer Studio test started and every runtime peer answered an eval.'
+            : startFailure?.message ?? (evalFailure?.disconnected
+              ? `Multiplayer Studio test started, but ${evalFailure.disconnected.join(', ')} disconnected before answering an eval.`
+              : evalFailure
+                ? 'Multiplayer Studio test started, but some runtime peers did not answer an eval before ready_timeout_s.'
+                : 'Multiplayer Studio test start was requested, but MCP did not detect the required server/client peers before timeout.')
+              + (startTeardown === undefined || startFailure !== undefined
+                ? ''
+                : startTeardown.teardownConfirmed === true
+                  ? typeof startTeardown.closedTestWindows === 'number'
+                    ? ` MCP ended the attempt and closed its ${startTeardown.closedTestWindows} test window(s).`
+                    : ' MCP ended the attempt.'
+                  : ' MCP could not confirm that the attempt\'s test windows closed; call multiplayer_playtest action="end".'),
+          studioError: startFailure?.studioError,
+          recoveryHint: startFailure?.recoveryHint ?? evalFailure?.recoveryHint,
+          ...startTeardown,
+          elapsedMs: Date.now() - startedAt,
           startedAt,
         }),
       }],
+    };
+  }
+
+  // Ends a start that failed or was cancelled: through the server plugin when
+  // one connected, and by closing the test's windows either way.
+  private async _teardownFailedStart(instanceId: string, testId: string): Promise<Record<string, unknown>> {
+    let ended: Record<string, unknown>;
+    try {
+      ended = this._parseTextResult(await this.multiplayerTestEnd('start_failed', 30, instanceId));
+    } catch (error) {
+      // For example clients connected without a server: no plugin can end the test.
+      ended = { error: error instanceof Error ? error.message : String(error) };
+    }
+    const closedByEnd = typeof ended.closedTestWindows === 'number' ? ended.closedTestWindows : 0;
+    if (ended.teardownConfirmed === true) {
+      return { teardownConfirmed: true, ...(closedByEnd > 0 ? { closedTestWindows: closedByEnd } : {}) };
+    }
+    // The server refused EndTest, or no plugin could be asked: close the windows directly.
+    const teardown = await this._endTestWindows(instanceId, 30, 0, testId);
+    const { cleanup } = teardown;
+    const closed = closedByEnd + (cleanup.tracked ? cleanup.closed : 0);
+    const runtimeLeft = this._runtimeTargetsForScope(instanceId).length > 0;
+    return {
+      teardownConfirmed: cleanup.tracked && teardown.confirmed && !runtimeLeft,
+      ...(closed > 0 ? { closedTestWindows: closed } : {}),
+      ...(cleanup.tracked && cleanup.remaining > 0 ? { remainingTestWindows: cleanup.remaining } : {}),
+      ...(cleanup.tracked && cleanup.error !== undefined ? { testWindowError: cleanup.error } : {}),
+      teardownError: typeof ended.error === 'string'
+        ? ended.error
+        : cleanup.tracked ? undefined : `Test windows cannot be closed here: ${cleanup.reason}`,
     };
   }
 
@@ -4004,23 +5522,45 @@ export class RobloxStudioTools {
     };
   }
 
-  async multiplayerTestLeaveClient(target: string = 'client-1', timeout?: number, instance_id?: string) {
-    if (!/^client-\d+$/.test(target)) {
+  async multiplayerTestLeaveClient(target?: string, timeout?: number, instance_id?: string) {
+    if (target && !/^client-\d+$/.test(target)) {
       throw new Error(`multiplayer_test_leave_client requires target=client-N (got: ${target})`);
     }
     const refresh = this.bridge.refreshTopologyForRouting();
     if (refresh) await refresh;
-    const clientTarget = this._resolveSingleTarget(target, instance_id);
+    const role = this._targetForInstanceId(instance_id, { requested: target, fallback: 'client-1', accepts: isClientRole });
+    const clientTarget = this._resolveSingleTarget(role, instance_id);
     const group = this.bridge.getMultiplayerGroups().find((candidate) =>
       candidate.instanceIds.includes(clientTarget.instanceId)
     );
     const scopeInstanceId = group?.controllerInstanceId ?? clientTarget.instanceId;
-    const response = await this._requestPeer(
-      '/api/multiplayer-test-leave-client',
-      {},
-      clientTarget.targetPeerId,
-    );
-    if (response?.error) {
+    let response: StudioToolResponse | undefined;
+    let requestFailed = false;
+    let requestError: unknown;
+    try {
+      response = await this._requestPeer(
+        '/api/multiplayer-test-leave-client',
+        {},
+        clientTarget.targetPeerId,
+      );
+    } catch (error) {
+      // The client's proxy can disconnect while the request is pending.
+      requestFailed = true;
+      requestError = error;
+    }
+    if (requestFailed || response?.error) {
+      // A client whose Player already left cannot answer; that is not a failure to leave.
+      if (await this._clientAlreadyLeft(scopeInstanceId, clientTarget.targetPeerId)) {
+        return this._textResult({
+          success: true,
+          left: true,
+          alreadyLeft: true,
+          message: `${clientTarget.role} had already left (its Player is no longer in the server); removed it.`,
+          roles: this._rolesForScope(scopeInstanceId),
+          state: await this._buildMultiplayerState(scopeInstanceId),
+        });
+      }
+      if (requestFailed) throw requestError;
       return { content: [{ type: 'text', text: JSON.stringify(response) }] };
     }
     const wait = await this._waitForRuntimeRoles(
@@ -4059,14 +5599,26 @@ export class RobloxStudioTools {
         (role) => role === 'server' || /^client-\d+$/.test(role),
       );
       if (!hasRuntime) {
-        if (group) await this.bridge.removeMultiplayerGroupEverywhere(group.id);
+        // No plugin to ask, but a test window whose plugin is still loading, or
+        // never connected, keeps running until its process is closed.
+        const teardown = await this._endTestWindows(instanceId, timeout ?? 30, 0, group?.id);
+        const { cleanup } = teardown;
+        const found = cleanup.tracked ? cleanup.found : 0;
+        if (group && teardown.confirmed) await this.bridge.removeMultiplayerGroupEverywhere(group.id);
         return this._textResult({
           success: true,
           multiplayerGroupId: group?.id,
           ended: true,
-          alreadyEnded: true,
-          teardownConfirmed: true,
-          message: 'No active multiplayer test to end (already ended).',
+          alreadyEnded: found === 0 && teardown.confirmed,
+          teardownConfirmed: teardown.confirmed,
+          ...testWindowFields(cleanup),
+          ...(teardown.confirmed ? {} : {
+            editPhase: teardown.editPhase,
+            ...(cleanup.tracked ? {} : { testWindowTracking: cleanup.reason }),
+          }),
+          message: found === 0 && teardown.confirmed
+            ? 'No active multiplayer test to end (already ended).'
+            : undefined,
         });
       }
       throw error;
@@ -4088,47 +5640,148 @@ export class RobloxStudioTools {
       });
     }
     const editDone = await this._waitForMultiplayerEditDone(scopeInstanceId, timeout ?? 30);
-    const wait = await this._waitForRuntimeRoles(
+    let wait = await this._waitForRuntimeRoles(
       scopeInstanceId,
       { noRuntime: true },
       timeout ?? 30,
     );
+    // Plugins disconnecting is not the windows exiting: close any test window
+    // still running, including one whose plugin never connected.
+    let teardown = await this._endTestWindows(
+      scopeInstanceId, wait.ok ? 10 : 0, wait.ok ? TEST_WINDOW_EXIT_GRACE_MS : 0, group?.id,
+    );
+    if (!wait.ok && teardown.cleanup.tracked && teardown.cleanup.closed > 0) {
+      // Closing the windows drops their plugins; then Studio ends the test.
+      wait = await this._waitForRuntimeRoles(scopeInstanceId, { noRuntime: true }, 10);
+      if (wait.ok) {
+        const settled = await this._endTestWindows(scopeInstanceId, 10, 0, group?.id);
+        const before = teardown.cleanup;
+        teardown = settled.cleanup.tracked
+          ? { ...settled, cleanup: { ...settled.cleanup, found: before.found + settled.cleanup.found, closed: before.closed + settled.cleanup.closed } }
+          : settled;
+      }
+    }
+    const teardownConfirmed = wait.ok && teardown.confirmed;
     const state = await this._buildMultiplayerState(scopeInstanceId);
     const result = this._textResult({
       ...response,
       multiplayerGroupId: group?.id,
       ended: response.success === true,
-      teardownConfirmed: wait.ok,
+      teardownConfirmed,
       editDone,
       timedOut: wait.timedOut,
       roles: wait.roles,
+      ...testWindowFields(teardown.cleanup),
       state,
     });
-    if (wait.ok && group) await this.bridge.removeMultiplayerGroupEverywhere(group.id);
+    if (teardownConfirmed && group) await this.bridge.removeMultiplayerGroupEverywhere(group.id);
     return result;
   }
 
   async getConnectedInstances() {
     const refresh = this.bridge.refreshTopologyForRouting();
     if (refresh) await refresh;
+    const rejectedInstances = this.bridge.getVersionRejections().map((rejection) => ({
+      instanceId: rejection.instanceId,
+      role: rejection.role,
+      placeName: rejection.placeName,
+      pluginVersion: rejection.pluginVersion,
+      pluginVariant: rejection.pluginVariant,
+      serverVersion: rejection.serverVersion,
+      rejectedAt: new Date(rejection.rejectedAt).toISOString(),
+      hint: rejection.hint,
+    }));
     return this._textResult({
       instances: this.bridge.getConnectedInstances(),
       multiplayerGroups: this.bridge.getConnectedMultiplayerGroups(),
+      ...(rejectedInstances.length > 0 ? { rejectedInstances } : {}),
     });
   }
 
-  async getRequestStatus(request_id: string) {
-    if (typeof request_id !== 'string' || request_id.length === 0 || request_id.length > 128) {
-      throw new Error('request_id must contain between 1 and 128 characters');
+  async getRequestStatus(request_id: string, wait_ms?: number, signal?: AbortSignal) {
+    if (!isValidOperationId(request_id)) {
+      throw new Error(`request_id must contain between 1 and ${MAX_OPERATION_ID_LENGTH} characters`);
     }
-    const status = await this.bridge.getRequestStatusEverywhere(request_id);
-    if (status) return this._textResult({ ...status });
-    return this._textResult({
-      requestId: request_id,
-      state: 'unknown',
-      outcome: 'unknown',
-      message: 'No retained operation record. It may have expired, been evicted, or belonged to an earlier server session. Do not infer that the mutation was not executed.',
-    });
+    if (wait_ms !== undefined && (!Number.isInteger(wait_ms) || wait_ms < 0 || wait_ms > MAX_OPERATION_WAIT_MS)) {
+      throw new Error(`wait_ms must be an integer from 0 to ${MAX_OPERATION_WAIT_MS}`);
+    }
+    // One status call must also answer inside the client's timeout, so a longer
+    // wait_ms is cut to the response budget; waitCappedMs reports the wait used.
+    const waitMs = Math.min(wait_ms ?? 0, responseBudgetMs());
+    const capped = wait_ms !== undefined && wait_ms > waitMs ? { waitCappedMs: waitMs } : {};
+    const job = this.toolJobs.get(request_id);
+    if (job) {
+      const outcome = await this._awaitToolJob(job, waitMs, signal);
+      if (!outcome) return this._textResult({ ...this._toolJobPending(job), ...capped });
+      const status = {
+        requestId: job.id,
+        state: 'settled',
+        tool: job.tool,
+        action: job.action,
+        elapsedMs: (job.settledAt ?? Date.now()) - job.startedAt,
+      };
+      // One JSON item with the result nested: MCP clients read success, error and
+      // structuredContent from the first JSON text item, so a collected result
+      // must flag a failure the same way the direct call would have.
+      if ('error' in outcome) {
+        return { content: [{ type: 'text', text: JSON.stringify({ ...publicToolErrorBody(job.tool, outcome.error), ...status, outcome: 'error' }) }], isError: true };
+      }
+      const text = outcome.result.content.find((item) => item.type === 'text')?.text;
+      let result: unknown = text;
+      try {
+        if (text !== undefined) result = JSON.parse(text);
+      } catch {
+        // Not JSON: return the text as it is.
+      }
+      const inner = result && typeof result === 'object' && !Array.isArray(result) ? result as Record<string, unknown> : {};
+      const failed = inner.success === false || (typeof inner.error === 'string' && inner.error.length > 0);
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ ...status, outcome: 'result', result }) }],
+        ...(failed ? { isError: true } : {}),
+      };
+    }
+    const deadline = Date.now() + waitMs;
+    // A generate_model job may still be preparing its reference image here,
+    // before the bridge holds any record of it.
+    if (this.referenceUploads.view(request_id)) {
+      await this.referenceUploads.waitForPreparation(request_id, waitMs, signal);
+      const preparation = this.referenceUploads.view(request_id);
+      if (preparation && preparation.stage !== 'dispatched') {
+        return this._textResult({ ...this._preparationStatus(request_id, preparation), ...capped });
+      }
+    }
+    const remainingMs = Math.max(0, deadline - Date.now());
+    return this._operationStatusResult(request_id, await this.bridge.getRequestStatusEverywhere(request_id, remainingMs, signal), capped);
+  }
+
+  private _requestStatusResult(requestId: string, status: RequestStatus | undefined, extra: Record<string, unknown> = {}) {
+    return this._textResult(status ? { ...status, ...extra } : { ...unretainedStatus(requestId), ...extra });
+  }
+
+  // A bridge status, plus the reference-image preparation and an overall phase
+  // when this server prepared the operation for generate_model.
+  private _operationStatusResult(requestId: string, status: RequestStatus | undefined, extra: Record<string, unknown> = {}) {
+    const preparation = this.referenceUploads.view(requestId);
+    if (!preparation) return this._requestStatusResult(requestId, status, extra);
+    if (!status) return this._textResult({ ...unretainedStatus(requestId), preparation, ...extra });
+    return this._textResult({ ...status, phase: generationPhase(status), preparation, ...extra });
+  }
+
+  // A generate_model job that has not reached the bridge, shaped like a request
+  // status. Its generation has not been sent, so it has not executed.
+  private _preparationStatus(requestId: string, preparation: ReferenceUploadView): Record<string, unknown> {
+    const failed = preparation.stage === 'upload_failed' || preparation.stage === 'upload_unknown' || preparation.error !== undefined;
+    return {
+      requestId,
+      targetPeerId: preparation.targetPeerId,
+      queuedAt: preparation.startedAt,
+      phase: failed ? 'failed' : preparation.stage === 'uploading' ? 'uploading' : 'preparing',
+      stage: 'preparing',
+      state: failed ? 'settled' : 'pending',
+      outcome: failed ? 'error' : 'pending',
+      executionOutcome: 'not_executed',
+      preparation,
+    };
   }
 
 
@@ -4235,7 +5888,13 @@ export class RobloxStudioTools {
     };
   }
 
-  async insertAsset(assetId: number, parentPath?: string, position?: { x: number; y: number; z: number }, instance_id?: string) {
+  async insertAsset(
+    assetId: number,
+    parentPath?: string,
+    position?: { x: number; y: number; z: number },
+    instance_id?: string,
+    operation_id?: string,
+  ) {
     if (!assetId) {
       throw new Error('Asset ID is required for insert_asset');
     }
@@ -4243,7 +5902,7 @@ export class RobloxStudioTools {
       assetId,
       parentPath: parentPath || 'game.Workspace',
       position
-    }, undefined, instance_id);
+    }, undefined, instance_id, undefined, undefined, operation_id);
     return {
       content: [{
         type: 'text',
@@ -4256,7 +5915,17 @@ export class RobloxStudioTools {
     try {
       return await this._generateModel(request, instance_id);
     } catch (error) {
-      if (error instanceof RoutingFailure) throw error;
+      // Structured failures keep their code and recovery fields (request ID,
+      // stage, outcome) for the shared error formatter; only plain validation
+      // errors are reported inline.
+      if (
+        error instanceof RoutingFailure
+        || error instanceof RequestFailure
+        || error instanceof StudioOperationError
+        || error instanceof OpenCloudOperationError
+        || error instanceof ReferenceUploadError
+        || error instanceof MultiplayerGroupInUseError
+      ) throw error;
       const message = error instanceof Error ? error.message : String(error);
       return {
         content: [{
@@ -4321,33 +5990,18 @@ export class RobloxStudioTools {
       modelSize = { x, y, z };
     }
 
+    let referencePng: Buffer | undefined;
     let image: GenerateModelImage | undefined;
     if (imagePath) {
       const decoded = decodeImagePathToRgba(imagePath);
-      const png = rgbaToPng(decoded.rgba, decoded.width, decoded.height);
-      const imageAssetId = await this.uploadGenerateModelReferenceImage(
-        png,
-        instance_id,
-      );
-      image = {
-        kind: 'asset',
-        asset_id: imageAssetId,
-      };
+      referencePng = rgbaToPng(decoded.rgba, decoded.width, decoded.height);
     } else if (imageBase64) {
       const imageMimeType = request.image_mime_type;
       if (imageMimeType !== 'image/png') {
         throw new Error('image_mime_type must be "image/png" when image_base64 is provided.');
       }
       const decoded = decodePngBase64ToRgba(imageBase64);
-      const png = rgbaToPng(decoded.rgba, decoded.width, decoded.height);
-      const imageAssetId = await this.uploadGenerateModelReferenceImage(
-        png,
-        instance_id,
-      );
-      image = {
-        kind: 'asset',
-        asset_id: imageAssetId,
-      };
+      referencePng = rgbaToPng(decoded.rgba, decoded.width, decoded.height);
     } else if (imageAssetId !== undefined) {
       if (imageAssetId <= 0) throw new Error('image_asset_id must be a positive number.');
       image = { kind: 'asset', asset_id: imageAssetId };
@@ -4362,6 +6016,13 @@ export class RobloxStudioTools {
     if (timeoutMs !== undefined && timeoutMs > 300000) {
       throw new Error('timeout_ms must be 300000 or less.');
     }
+    const operationId = request.operation_id;
+    if (operationId !== undefined && !isValidOperationId(operationId)) {
+      throw new Error(`operation_id must contain between 1 and ${MAX_OPERATION_ID_LENGTH} characters.`);
+    }
+    if (request.async !== undefined && typeof request.async !== 'boolean') {
+      throw new Error('async must be a boolean.');
+    }
 
     const payload: Record<string, unknown> = {
       prompt,
@@ -4375,14 +6036,115 @@ export class RobloxStudioTools {
     if (!schemaGroups) {
       payload.schema = schema ?? 'Body1';
     }
+    const submit = request.async === true;
+    if (!referencePng) return this._dispatchGenerateModel(payload, instance_id, timeoutMs, submit, operationId, undefined);
+    const uploadUnavailable = this.referenceUploadUnavailable();
+    if (uploadUnavailable) throw new Error(uploadUnavailable);
+    // Pin the target before preparing anything: a request that cannot reach
+    // an edit Peer must not upload an image first, and the generation must
+    // reach this Studio even if another one connects during the upload. A
+    // retry that names no instance_id returns to its operation's Instance.
+    const pinnedInstanceId = operationId !== undefined ? this.referenceUploads.pinnedInstance(operationId) : undefined;
+    const { targetPeerId, targetInstanceId } = await this._resolveEditTarget(instance_id ?? pinnedInstanceId).catch((error: unknown) => {
+      // A retry that named no instance_id follows its operation; naming another
+      // connected Studio would only collide with that operation's record.
+      if (instance_id === undefined && pinnedInstanceId !== undefined && error instanceof RoutingFailure) {
+        throw new RoutingFailure({
+          ...error.routingError,
+          message: `Operation ${operationId} is tied to Studio instance ${pinnedInstanceId}, which is no longer connected; reconnect that Studio, or start over with a new operation_id.`,
+        });
+      }
+      throw error;
+    });
+    if (submit && !this.bridge.supportsPrimaryFeature('submit')) {
+      throw new RequestFailure(
+        'The primary MCP server cannot start a job that outlives the call; call without async, or restart that server on this version. Nothing was uploaded; queued; not_executed',
+        'primary_unsupported',
+        { requestId: operationId ?? randomUUID(), targetPeerId, stage: 'queued', outcome: 'not_executed', executionOutcome: 'not_executed' },
+      );
+    }
 
-    const response = await this._callSingle('/api/generate-model', payload, 'edit', instance_id, timeoutMs);
-    return {
-      content: [{
-        type: 'text',
-        text: JSON.stringify(response),
-      }],
+    // Every upload mints a new asset ID, so a retry is identified by the
+    // reference image's content rather than by the dispatched payload.
+    const png = referencePng;
+    const identity = { ...payload, image: { kind: 'png_sha256', sha256: createHash('sha256').update(png).digest('hex') } };
+    const attempt: ReferenceUploadAttempt = {
+      upload: (progress) => this.uploadGenerateModelReferenceImage(png, targetInstanceId, progress),
+      resume: (checkpoint, progress) => this.resumeGenerateModelReferenceImage(checkpoint, targetInstanceId, progress),
     };
+    if (operationId === undefined && !submit) {
+      // Nothing can retry a call without an operation ID, so nothing is shared.
+      payload.image = { kind: 'asset', asset_id: await attempt.upload(UNTRACKED_UPLOAD) };
+      return this._dispatchGenerateModel(payload, targetInstanceId, timeoutMs, false, undefined, identity);
+    }
+
+    // An async job without a caller ID still needs one before its upload starts.
+    const jobId = operationId ?? randomUUID();
+    const identityKey = createHash('sha256').update(JSON.stringify({ endpoint: '/api/generate-model', identity })).digest('hex');
+    const prepared = this.referenceUploads.lookup(jobId, identityKey, targetPeerId, targetInstanceId);
+    if (operationId !== undefined && !prepared) {
+      // Another server's caller may already have started this operation on
+      // the bridge; rejoin it instead of uploading the image again.
+      const joined = await this.bridge.joinOperation('/api/generate-model', targetPeerId, jobId, identity);
+      if (joined && submit) return this._requestStatusResult(jobId, joined.status);
+      if (joined) return { content: [{ type: 'text', text: JSON.stringify(await joined.response()) }] };
+    }
+    let dispatchPeerId = targetPeerId;
+    const generate = async () => {
+      payload.image = {
+        kind: 'asset',
+        asset_id: await this.referenceUploads.acquire(jobId, identityKey, targetPeerId, targetInstanceId, attempt),
+      };
+      // Dispatch resolves only within the pinned Instance: if it left, this
+      // fails as not admitted and the uploaded image is kept for a retry.
+      return this._dispatchGenerateModel(payload, targetInstanceId, timeoutMs, submit, jobId, identity, (peerId) => {
+        dispatchPeerId = peerId;
+        this.referenceUploads.dispatched(jobId, peerId);
+      });
+    };
+    // Checked again in the same turn that starts the work: a concurrent caller
+    // may have claimed this ID while the bridge was consulted.
+    const current = this.referenceUploads.lookup(jobId, identityKey, targetPeerId, targetInstanceId);
+    const job = generate();
+    this.referenceUploads.attach(jobId, job);
+    job.catch((error: unknown) => {
+      if (generationNotAdmitted(error)) this.referenceUploads.notDispatched(jobId, dispatchPeerId, error);
+    });
+    if (submit && current?.imageAssetId === undefined) {
+      // The job outlives this call from the moment its upload starts. Its
+      // progress and any failure are reported by get_request_status.
+      return this._textResult(this._preparationStatus(jobId, this.referenceUploads.view(jobId)!));
+    }
+    return job;
+  }
+
+  // The edit Peer for instance_id and the Studio Instance it belongs to. A
+  // multi-step operation pins the Instance, so a plugin reload in that Studio
+  // still reaches it, but a different Studio never does.
+  private _resolveEditTarget(instance_id: string | undefined): Promise<{ targetPeerId: string; targetInstanceId: string }> {
+    return this._withSinglePeer('edit', instance_id, undefined, async (targetPeerId, targetInstanceId) => ({ targetPeerId, targetInstanceId }));
+  }
+
+  private async _dispatchGenerateModel(
+    payload: Record<string, unknown>,
+    instance_id: string | undefined,
+    timeoutMs: number | undefined,
+    submit: boolean,
+    operationId: string | undefined,
+    identity: unknown,
+    onDispatch?: (targetPeerId: string) => void,
+  ) {
+    return this._withSinglePeer('edit', instance_id, undefined, async (targetPeerId) => {
+      onDispatch?.(targetPeerId);
+      if (submit) {
+        // The job stays tied to this Peer and outlives the caller; timeout_ms only
+        // bounds how long the bridge holds it open. Observe it with get_request_status.
+        const status = await this.client.submit('/api/generate-model', payload, targetPeerId, timeoutMs, operationId, identity);
+        return this._operationStatusResult(status.requestId, status);
+      }
+      const response = await this._requestPeer('/api/generate-model', payload, targetPeerId, timeoutMs, undefined, operationId, identity);
+      return { content: [{ type: 'text', text: JSON.stringify(response) }] };
+    });
   }
 
   async previewAsset(
@@ -4629,9 +6391,23 @@ export class RobloxStudioTools {
     throw new Error(`Reference image upload succeeded, but the backing image asset ID could not be resolved for Decal ${decalAssetId}.${suffix}`);
   }
 
+  // Why a reference image cannot be uploaded from this server, or undefined.
+  // Checked before a generation is routed, so it fails without starting a job.
+  private referenceUploadUnavailable(): string | undefined {
+    if (this.cookieClient.hasCookie()) return undefined;
+    if (!this.openCloudClient.hasApiKey()) {
+      return 'image_path and image_base64 require Roblox asset upload credentials because GenerateModelAsync only accepts rbxassetid:// or rbxasset:// image inputs. Set ROBLOX_OPEN_CLOUD_API_KEY plus ROBLOX_CREATOR_USER_ID or ROBLOX_CREATOR_GROUP_ID, or pass image_asset_id.';
+    }
+    if (!resolveUploadCreator()) {
+      return 'Creator identity required for image upload. Set ROBLOX_CREATOR_USER_ID or ROBLOX_CREATOR_GROUP_ID, or pass image_asset_id.';
+    }
+    return undefined;
+  }
+
   private async uploadGenerateModelReferenceImage(
     imageContent: Buffer,
-    instance_id?: string,
+    instance_id: string | undefined,
+    progress: ReferenceUploadProgress = UNTRACKED_UPLOAD,
   ): Promise<number> {
     if (this.cookieClient.hasCookie()) {
       const result = await this.cookieClient.uploadImage({
@@ -4639,32 +6415,17 @@ export class RobloxStudioTools {
         fileName: 'generate-model-reference.png',
         displayName: STUDIO_ASSISTANT_SOURCE_IMAGE_LABEL,
         description: STUDIO_ASSISTANT_SOURCE_IMAGE_LABEL,
-        userId: process.env.ROBLOX_CREATOR_USER_ID,
-        groupId: process.env.ROBLOX_CREATOR_GROUP_ID,
+        ...resolveUploadCreator(),
+        onSending: () => progress.sending(),
+        onAccepted: (id) => progress.accepted({ provider: 'user_auth', id }),
       });
       return result.assetId;
     }
 
-    if (!this.openCloudClient.hasApiKey()) {
-      throw new Error(
-        'image_path and image_base64 require Roblox asset upload credentials because GenerateModelAsync only accepts rbxassetid:// or rbxasset:// image inputs. Set ROBLOX_OPEN_CLOUD_API_KEY plus ROBLOX_CREATOR_USER_ID or ROBLOX_CREATOR_GROUP_ID, or pass image_asset_id.'
-      );
-    }
-
-    const resolvedGroupId = process.env.ROBLOX_CREATOR_GROUP_ID;
-    const resolvedUserId = process.env.ROBLOX_CREATOR_USER_ID;
-    if (!resolvedUserId && !resolvedGroupId) {
-      throw new Error(
-        'Creator identity required for image upload. Set ROBLOX_CREATOR_USER_ID or ROBLOX_CREATOR_GROUP_ID, or pass image_asset_id.'
-      );
-    }
-
-    const creator: { userId?: string; groupId?: string } = {};
-    if (resolvedGroupId) {
-      creator.groupId = resolvedGroupId;
-    } else {
-      creator.userId = resolvedUserId;
-    }
+    const unavailable = this.referenceUploadUnavailable();
+    if (unavailable) throw new Error(unavailable);
+    // referenceUploadUnavailable already rejected a missing creator.
+    const creator = resolveUploadCreator() ?? {};
 
     const result = await this.openCloudClient.createAsset(
       {
@@ -4675,12 +6436,42 @@ export class RobloxStudioTools {
       },
       imageContent,
       'generate-model-reference.png',
+      {
+        onSending: () => progress.sending(),
+        onAccepted: (id) => progress.accepted({ provider: 'open_cloud', id }),
+      },
     );
+    return this.resolveCreatedReferenceDecal(result, instance_id, progress);
+  }
 
+  // Continues an upload Roblox already accepted, or resolves the image of a
+  // Decal it already created, without sending the image again.
+  private async resumeGenerateModelReferenceImage(
+    checkpoint: ReferenceUploadCheckpoint,
+    instance_id: string | undefined,
+    progress: ReferenceUploadProgress,
+  ): Promise<number> {
+    if (checkpoint.createdAssetId !== undefined) {
+      return this.resolveUploadedReferenceImageId(checkpoint.createdAssetId, instance_id);
+    }
+    const operation = checkpoint.remoteOperation;
+    if (!operation) throw new Error('A reference image upload can only be resumed from a remote operation.');
+    if (operation.provider === 'user_auth') {
+      return (await this.cookieClient.resumeImageUpload(operation.id)).assetId;
+    }
+    return this.resolveCreatedReferenceDecal(await this.openCloudClient.resumeAssetOperation(operation.id), instance_id, progress);
+  }
+
+  private async resolveCreatedReferenceDecal(
+    result: AssetOperationResponse,
+    instance_id: string | undefined,
+    progress: ReferenceUploadProgress,
+  ): Promise<number> {
     const decalId = result.response?.assetId;
     if (!decalId || !/^\d+$/.test(decalId)) {
       throw new Error('Reference image upload did not return an asset ID.');
     }
+    progress.created(decalId);
     return this.resolveUploadedReferenceImageId(decalId, instance_id);
   }
 
@@ -4692,14 +6483,17 @@ export class RobloxStudioTools {
     userId?: string,
     groupId?: string
   ) {
-    if (!fs.existsSync(filePath)) {
-      throw new Error(`File not found: ${filePath}`);
-    }
-
-    const fileContent = fs.readFileSync(filePath);
+    // Non-blocking and bounded: a FIFO cannot stall the server and an
+    // oversized file is rejected before it is read or uploaded.
+    const limitBytes = openCloudAssetUploadLimitBytes(assetType);
+    const fileContent = await readRegularFileWithinLimitAsync(filePath, 'File', (size) => {
+      if (size > limitBytes) {
+        const limit = assetType === 'Video' ? '3.75 GB' : '20 MB';
+        throw new Error(`File exceeds Roblox's ${limitBytes}-byte (${limit}) ${assetType} upload limit: ${filePath}`);
+      }
+    });
     const fileName = path.basename(filePath);
-    const resolvedGroupId = groupId || process.env.ROBLOX_CREATOR_GROUP_ID;
-    const resolvedUserId = userId || process.env.ROBLOX_CREATOR_USER_ID;
+    const resolvedCreator = resolveUploadCreator(userId, groupId);
 
     if (assetType === 'Decal' && this.cookieClient.hasCookie()) {
       const result = await this.cookieClient.uploadImage({
@@ -4707,8 +6501,7 @@ export class RobloxStudioTools {
         fileName,
         displayName,
         description: description || '',
-        userId: resolvedUserId,
-        groupId: resolvedGroupId,
+        ...resolvedCreator,
       });
       return {
         content: [{
@@ -4736,18 +6529,12 @@ export class RobloxStudioTools {
       );
     }
 
-    if (!resolvedUserId && !resolvedGroupId) {
+    if (!resolvedCreator) {
       throw new Error(
         'Creator identity required for Open Cloud upload. Set ROBLOX_CREATOR_USER_ID or ROBLOX_CREATOR_GROUP_ID, or pass userId/groupId as parameters.'
       );
     }
-
-    const creator: { userId?: string; groupId?: string } = {};
-    if (resolvedGroupId) {
-      creator.groupId = resolvedGroupId;
-    } else {
-      creator.userId = resolvedUserId;
-    }
+    const creator = resolvedCreator;
 
     const result = await this.openCloudClient.createAsset(
       {
@@ -4784,18 +6571,22 @@ export class RobloxStudioTools {
     };
   }
 
-  async simulateMouseInput(action: string, x: number, y: number, button?: string, scrollDirection?: string, target?: string, instance_id?: string) {
+  async simulateMouseInput(action: string, x: number, y: number, button?: string, wheel?: number, target?: string, instance_id?: string) {
     if (!action) {
       throw new Error('action is required for simulate_mouse_input');
+    }
+    if (action === 'scroll' && (typeof wheel !== 'number' || !Number.isFinite(wheel) || wheel === 0)) {
+      throw new Error('wheel must be a non-zero number when action is scroll');
     }
     // Default to the running playtest client (where the input pipeline lives)
     // when the caller didn't pick a target; fall back to edit otherwise.
     const refresh = this.bridge.refreshTopologyForRouting();
     if (refresh) await refresh;
     const { instanceId, clientRole } = this._resolveRuntime(instance_id);
+    const role = this._targetForInstanceId(instance_id, { requested: target, fallback: clientRole ?? 'edit', accepts: isClientRole });
     const response = await this._callSingle('/api/simulate-mouse-input', {
-      action, x, y, button
-    }, target || clientRole || 'edit', instanceId);
+      action, x, y, button, wheel
+    }, role, instanceId);
     return {
       content: [{
         type: 'text',
@@ -4811,9 +6602,10 @@ export class RobloxStudioTools {
     const refresh = this.bridge.refreshTopologyForRouting();
     if (refresh) await refresh;
     const { instanceId, clientRole } = this._resolveRuntime(instance_id);
+    const role = this._targetForInstanceId(instance_id, { requested: target, fallback: clientRole ?? 'edit', accepts: isClientRole });
     const response = await this._callSingle('/api/simulate-keyboard-input', {
       keyCode, action, duration, text
-    }, target || clientRole || 'edit', instanceId);
+    }, role, instanceId);
     return {
       content: [{
         type: 'text',
@@ -4832,8 +6624,10 @@ export class RobloxStudioTools {
       classFilter?: string;
       dryRun?: boolean;
       maxReplacements?: number;
+      expectedRevisions?: unknown;
     },
-    instance_id?: string
+    instance_id?: string,
+    operation_id?: string,
   ) {
     if (!pattern) {
       throw new Error('pattern is required for find_and_replace_in_scripts');
@@ -4841,95 +6635,78 @@ export class RobloxStudioTools {
     if (replacement === undefined || replacement === null) {
       throw new Error('replacement is required for find_and_replace_in_scripts');
     }
+    const { expectedRevisions: requestedRevisions, ...searchOptions } = options ?? {};
+    assertScriptClassFilter('find_and_replace_in_scripts', searchOptions.classFilter);
+    const { maxReplacements } = searchOptions;
+    if (maxReplacements !== undefined && (!Number.isInteger(maxReplacements) || maxReplacements < 1)) {
+      throw new Error('find_and_replace_in_scripts maxReplacements must be a positive integer');
+    }
+    const expectedRevisions = optionalRevisionMap('find_and_replace_in_scripts', requestedRevisions);
     const response = await this._callSingle('/api/find-and-replace-in-scripts', {
       pattern,
       replacement,
-      ...options
-    }, undefined, instance_id);
-    return {
-      content: [{
-        type: 'text',
-        text: JSON.stringify(response)
-      }]
-    };
+      ...searchOptions,
+      ...(expectedRevisions === undefined ? {} : { expectedRevisions }),
+    }, undefined, instance_id, undefined, undefined, operation_id);
+    return this._textResult(response);
   }
 
   async getMemoryBreakdown(target?: string, tags?: string[], instance_id?: string) {
-    const tgt = target ?? 'all';
     const data: Record<string, unknown> = {};
     if (tags !== undefined) data.tags = tags;
-
-    const refresh = this.bridge.refreshTopologyForRouting();
-    if (refresh) await refresh;
-    const resolved = this.bridge.resolveTarget({ instance_id, target: tgt });
-    if (!resolved.ok) throw new RoutingFailure(resolved.error);
-
-    if (resolved.mode === 'single') {
-      const response = await this._requestPeer('/api/get-memory-breakdown', data, resolved.targetPeerId);
-      return { content: [{ type: 'text', text: JSON.stringify(response) }] };
-    }
-
-    const targets = resolved.targets;
-
-    const responses = await Promise.allSettled(
-      targets.map(async (t) => ({
-        peer: t.targetRole,
-        result: await this._requestPeer('/api/get-memory-breakdown', data, t.targetPeerId),
-      })),
-    );
-
-    const body: Record<string, unknown> = {};
-    for (let i = 0; i < responses.length; i++) {
-      const r = responses[i];
-      const peer = targets[i].targetRole;
-      if (r.status === 'fulfilled') {
-        body[peer] = r.value.result;
-      } else {
-        body[peer] = { error: 'disconnected' };
-      }
-    }
-
-    return { content: [{ type: 'text', text: JSON.stringify(body) }] };
+    return this._readPeerOrFanOut('/api/get-memory-breakdown', data, target, instance_id);
   }
 
   async getSceneAnalysis(mode?: string, target?: string, topN?: number, raw?: boolean, instance_id?: string) {
-    const tgt = target ?? 'all';
     const data: Record<string, unknown> = {};
     if (mode !== undefined) data.mode = mode;
     if (topN !== undefined) data.topN = topN;
     if (raw !== undefined) data.raw = raw;
+    return this._readPeerOrFanOut('/api/get-scene-analysis', data, target, instance_id);
+  }
 
+  // One Peer returns its response as is. A fanout keys each Peer's response by
+  // role and classifies it here, from the request outcome and the response
+  // envelope only: data nested inside a successful response is never inspected.
+  private async _readPeerOrFanOut(endpoint: string, data: Record<string, unknown>, target: string | undefined, instance_id: string | undefined) {
     const refresh = this.bridge.refreshTopologyForRouting();
     if (refresh) await refresh;
+    const tgt = this._targetForInstanceId(instance_id, { requested: target, fallback: 'all', accepts: anyRole });
     const resolved = this.bridge.resolveTarget({ instance_id, target: tgt });
     if (!resolved.ok) throw new RoutingFailure(resolved.error);
 
     if (resolved.mode === 'single') {
-      const response = await this._requestPeer('/api/get-scene-analysis', data, resolved.targetPeerId);
-      return { content: [{ type: 'text', text: JSON.stringify(response) }] };
+      return this._textResult(await this._requestPeer(endpoint, data, resolved.targetPeerId));
     }
 
-    const targets = resolved.targets;
-
+    const { targets } = resolved;
     const responses = await Promise.allSettled(
-      targets.map(async (t) => ({
-        peer: t.targetRole,
-        result: await this._requestPeer('/api/get-scene-analysis', data, t.targetPeerId),
-      })),
+      targets.map((peer) => this._requestPeer(endpoint, data, peer.targetPeerId)),
     );
-
-    const body: Record<string, unknown> = {};
-    for (let i = 0; i < responses.length; i++) {
-      const r = responses[i];
-      const peer = targets[i].targetRole;
-      if (r.status === 'fulfilled') {
-        body[peer] = r.value.result;
+    const peers: Record<string, unknown> = {};
+    const failures: string[] = [];
+    responses.forEach((response, index) => {
+      const role = targets[index].targetRole;
+      if (response.status === 'rejected') {
+        const failure = peerRequestFailure(response.reason);
+        peers[role] = failure;
+        failures.push(`${role}: ${failure.error}`);
       } else {
-        body[peer] = { error: 'disconnected' };
+        peers[role] = response.value;
+        const handlerError = asRecord(response.value)?.error;
+        if (typeof handlerError === 'string') failures.push(`${role}: ${boundedMessage(handlerError)}`);
       }
+    });
+    const summary = { requested: targets.length, succeeded: targets.length - failures.length, failed: failures.length };
+    if (summary.succeeded === 0) {
+      return this._textResult({
+        error: 'all_peers_failed',
+        message: boundedMessage(`Every Peer failed: ${failures.join('; ')}`),
+        summary,
+        ...peers,
+      });
     }
-
-    return { content: [{ type: 'text', text: JSON.stringify(body) }] };
+    return this._textResult({ ...(summary.failed > 0 ? { partial: true } : {}), summary, ...peers });
   }
 
   async exportRbxm(instancePaths: string[], outputPath: string, target?: string, instance_id?: string) {
@@ -4939,23 +6716,23 @@ export class RobloxStudioTools {
     if (!outputPath || typeof outputPath !== 'string') {
       throw new Error('output_path is required for export_rbxm');
     }
-    const tgt = target || 'edit';
-    if (tgt !== 'edit' && tgt !== 'server') {
-      throw new Error(`export_rbxm target must be "edit" or "server" (got: ${tgt})`);
+    if (target && target !== 'edit' && target !== 'server') {
+      throw new Error(`export_rbxm target must be "edit" or "server" (got: ${target})`);
     }
 
     const response = await this._callSingle(
       '/api/export-rbxm',
       { instance_paths: instancePaths },
-      tgt,
+      { requested: target, fallback: 'edit', accepts: (role) => role === 'server' },
       instance_id,
     ) as { error?: string; base64?: string; instance_count?: number };
 
+    const notice = pathNotice(response);
     if (response.error) {
-      return { content: [{ type: 'text', text: JSON.stringify({ error: response.error }) }] };
+      return { content: [{ type: 'text', text: JSON.stringify({ error: response.error, ...notice }) }] };
     }
     if (!response.base64) {
-      return { content: [{ type: 'text', text: JSON.stringify({ error: 'plugin returned no base64 payload' }) }] };
+      return { content: [{ type: 'text', text: JSON.stringify({ error: 'plugin returned no base64 payload', ...notice }) }] };
     }
 
     const bytes = Buffer.from(response.base64, 'base64');
@@ -4964,7 +6741,7 @@ export class RobloxStudioTools {
       fs.mkdirSync(path.dirname(resolved), { recursive: true });
       fs.writeFileSync(resolved, bytes);
     } catch (err) {
-      return { content: [{ type: 'text', text: JSON.stringify({ error: `failed to write ${resolved}: ${(err as Error).message}` }) }] };
+      return { content: [{ type: 'text', text: JSON.stringify({ error: `failed to write ${resolved}: ${(err as Error).message}`, ...notice }) }] };
     }
 
     return {
@@ -4974,6 +6751,7 @@ export class RobloxStudioTools {
           bytes_written: bytes.length,
           instance_count: response.instance_count ?? instancePaths.length,
           output_path: resolved,
+          ...notice,
         }),
       }],
     };
@@ -4985,6 +6763,7 @@ export class RobloxStudioTools {
     target?: string,
     instance_id?: string,
     signal?: AbortSignal,
+    operation_id?: string,
   ) {
     if (!source || typeof source !== 'object') {
       throw new Error('source is required for import_rbxm');
@@ -4992,14 +6771,17 @@ export class RobloxStudioTools {
     if (!parentPath || typeof parentPath !== 'string') {
       throw new Error('parent_path is required for import_rbxm');
     }
-    const tgt = target || 'edit';
-    if (tgt !== 'edit' && tgt !== 'server') {
-      throw new Error(`import_rbxm target must be "edit" or "server" (got: ${tgt})`);
+    if (target && target !== 'edit' && target !== 'server') {
+      throw new Error(`import_rbxm target must be "edit" or "server" (got: ${target})`);
     }
 
     const modes = ['path', 'url', 'base64'].filter((k) => (source as Record<string, unknown>)[k] !== undefined);
     if (modes.length !== 1) {
       throw new Error(`source must contain exactly one of { path, url, base64 } (got: ${modes.join(', ') || 'none'})`);
+    }
+    // Checked before the input is read; the bridge would reject it only after.
+    if (operation_id !== undefined && !isValidOperationId(operation_id)) {
+      throw new Error(`operation_id must be a nonblank string of at most ${MAX_OPERATION_ID_LENGTH} characters.`);
     }
 
     let input: Awaited<ReturnType<typeof readRbxmInput>>;
@@ -5009,7 +6791,8 @@ export class RobloxStudioTools {
       return this._textResult({ error: error instanceof Error ? error.message : String(error) });
     }
     const { bytes, sourceLabel } = input;
-
+    // The payload carries the bytes read, so a retry under the same operation_id
+    // recovers the first result only when the file or URL still holds them.
     const response = await this._callSingle(
       '/api/import-rbxm',
       {
@@ -5017,10 +6800,11 @@ export class RobloxStudioTools {
         parent_path: parentPath,
         source_label: sourceLabel,
       },
-      tgt,
+      { requested: target, fallback: 'edit', accepts: (role) => role === 'server' },
       instance_id,
       undefined,
       signal,
+      operation_id,
     );
 
     return { content: [{ type: 'text', text: JSON.stringify(response) }] };
@@ -5035,8 +6819,39 @@ export class RobloxStudioTools {
     quality?: number,
     maxBytes: number = MAX_INLINE_IMAGE_BYTES,
   ): Promise<EncodedViewportCapture> {
+    const fmt: 'jpeg' | 'png' = format === 'png' ? 'png' : 'jpeg';
+    return await this._withViewportQueue(instanceId, async () => {
+      const raw = await this._captureViewportRawNow(instanceId, targetRole, fmt === 'png' ? 'png' : 'rgba8');
+      return raw.success ? this._encodeViewportCapture(raw, fmt, quality, maxBytes) : raw;
+    });
+  }
+
+  // Captures `count` frames `intervalMs` apart. The caller holds the viewport
+  // queue, so no other capture or marker transaction runs in between.
+  private async _captureViewportFramesNow(
+    instanceId: string,
+    targetRole: string,
+    encoding: 'png' | 'rgba8',
+    count: number,
+    intervalMs: number,
+  ): Promise<ViewportFramesCapture> {
+    const startedAt = Date.now();
+    const frames: Array<{ capture: RawViewportCaptureOk; atMs: number }> = [];
+    for (let index = 0; index < count; index++) {
+      const wait = startedAt + index * intervalMs - Date.now();
+      if (wait > 0) await sleep(wait);
+      const atMs = Date.now() - startedAt;
+      const capture = await this._captureViewportRawNow(instanceId, targetRole, encoding);
+      if (!capture.success) return { ...capture, error: `frame ${index + 1} of ${count}: ${capture.error}` };
+      frames.push({ capture, atMs });
+    }
+    return { success: true, frames };
+  }
+
+  // Serializes viewport readers and marker transactions per Studio process.
+  private async _withViewportQueue<T>(instanceId: string, run: () => Promise<T>): Promise<T> {
     const previous = this.viewportCaptureQueues.get(instanceId) ?? Promise.resolve();
-    const capture = previous.then(() => this._captureViewportImageNow(instanceId, targetRole, format, quality, maxBytes));
+    const capture = previous.then(run);
     const settled = capture.then(() => undefined, () => undefined);
     this.viewportCaptureQueues.set(instanceId, settled);
     try {
@@ -5046,15 +6861,23 @@ export class RobloxStudioTools {
     }
   }
 
-  private async _captureViewportImageNow(
+  // One unencoded viewport frame, from Studio or from the host window.
+  // `encoding` only picks what Studio's fast path returns; the host window and
+  // the CaptureService fallbacks always answer with raw RGBA.
+  private async _captureViewportRawNow(
     instanceId: string,
     targetRole: string,
-    format?: string,
-    quality?: number,
-    maxBytes: number = MAX_INLINE_IMAGE_BYTES,
-  ): Promise<EncodedViewportCapture> {
-    const fmt: 'jpeg' | 'png' = format === 'png' ? 'png' : 'jpeg';
-    const q = quality === undefined ? 92 : Math.max(1, Math.min(100, Math.floor(quality)));
+    encoding: 'png' | 'rgba8',
+  ): Promise<RawViewportCapture> {
+    // Native Linux runs Studio under Wine, where Studio's own capture of the
+    // play viewport fails or comes back black. When the Studio process is
+    // known, grab its X11 window first and use Studio's capture as the fallback.
+    let hostFirstError: string | undefined;
+    if (isHostCapturePreferred() && await this._hostCaptureProcessId(instanceId) !== undefined) {
+      const host = await this._captureViewportFromHostWindow(instanceId, targetRole);
+      if (host.success) return { success: true, response: host.response, hostNote: '' };
+      hostFirstError = host.error;
+    }
 
     // Fast path: StudioCaptureService (Studio-only, FFlag-gated) reads the
     // framebuffer directly — no CaptureService callback, no EditableImage
@@ -5070,7 +6893,7 @@ export class RobloxStudioTools {
     // rendering peer: 'edit' when idle, 'client-N' during a playtest.
     let response = await this._callSingle(
       '/api/capture-studio',
-      { encoding: fmt === 'png' ? 'png' : 'rgba8' },
+      { encoding },
       targetRole,
       instanceId,
     ) as RawImageCaptureResponse;
@@ -5084,6 +6907,15 @@ export class RobloxStudioTools {
       (response.error?.includes('/api/capture-studio') ?? false);
     const studioFastPathUnavailable = studioFastPathMissing ? response.unavailable ?? response.error : undefined;
 
+    if (studioFastPathMissing && hostFirstError === undefined && isHostCapturePreferred()) {
+      // A Studio this server did not launch has no known process, so it skips
+      // the host-first grab above. Grab its window before falling back to
+      // CaptureService, which hands Wine play clients black frames; every
+      // Studio display is searched and the viewport markers pick the window.
+      const host = await this._captureViewportFromHostWindow(instanceId, targetRole);
+      if (host.success) return { success: true, response: host.response, hostNote: '', studioFastPathUnavailable };
+      hostFirstError = host.error;
+    }
     if (studioFastPathMissing) {
       if (targetRole.startsWith('client-')) {
         // Play mode. The running game VM can trigger CaptureScreenshot but can't
@@ -5091,13 +6923,22 @@ export class RobloxStudioTools {
         // the client to get the rbxtemp:// id, then read it back in the edit DM —
         // the rbxtemp handle is process-scoped and the edit/plugin identity is
         // allowed to promote it into a readable EditableImage.
-        const begin = await this._callSingle('/api/capture-begin', {}, targetRole, instanceId) as { contentId?: string; error?: string };
+        const begin = await this._callSingle('/api/capture-begin', {}, targetRole, instanceId) as {
+          contentId?: string;
+          error?: string;
+          screenWidth?: number;
+          screenHeight?: number;
+        };
         if (begin.error) {
           response = { error: begin.error };
         } else if (!begin.contentId) {
           response = { error: 'Screenshot capture failed: no content id returned from client.' };
         } else {
           response = await this._callSingle('/api/capture-read', { contentId: begin.contentId }, 'edit', instanceId) as RawImageCaptureResponse;
+          // Only the client DM can measure its simulated screen; the edit DM reads pixels.
+          if (!response.error && begin.screenWidth && begin.screenHeight) {
+            response = { ...response, screenWidth: begin.screenWidth, screenHeight: begin.screenHeight };
+          }
         }
       } else {
         // Edit mode: capture and read back in the same (edit) context.
@@ -5124,7 +6965,15 @@ export class RobloxStudioTools {
       response = { ...response, error: `Could not decode Studio's screenshot: ${error instanceof Error ? error.message : String(error)}` };
       hostReason = `Studio's capture failed (${response.error})`;
     }
-    if (hostReason !== undefined) {
+    if (hostFirstError !== undefined) {
+      if (response.error) {
+        response = { ...response, error: `${response.error} Host window capture failed first: ${hostFirstError}.` };
+      } else {
+        hostNote = hostReason === undefined
+          ? ` Host window capture failed (${hostFirstError}), so this came from Studio's ${response.source ?? 'capture'}.`
+          : ` Warning: host window capture failed (${hostFirstError}) and ${hostReason}, so this image may be blank.`;
+      }
+    } else if (hostReason !== undefined) {
       const host = await this._captureViewportFromHostWindow(instanceId, targetRole);
       if (host.success) {
         response = host.response;
@@ -5151,7 +7000,34 @@ export class RobloxStudioTools {
       }
       return { success: false, error: text, studioFastPathUnavailable };
     }
+    let deviceScreen: { width: number; height: number } | undefined;
+    try {
+      const resampled = resampleCaptureToDeviceScreen(response);
+      if (resampled) {
+        deviceScreen = { width: resampled.nativeWidth ?? 0, height: resampled.nativeHeight ?? 0 };
+        response = resampled;
+      }
+    } catch (error) {
+      return {
+        success: false,
+        error: `Could not resample the screenshot to the simulated device screen: ${error instanceof Error ? error.message : String(error)}`,
+        studioFastPathUnavailable,
+      };
+    }
+    if (response.width === undefined || response.height === undefined) {
+      return { success: false, error: 'Screenshot response missing dimensions.', studioFastPathUnavailable };
+    }
+    return { success: true, response, hostNote, studioFastPathUnavailable, ...(deviceScreen ? { deviceScreen } : {}) };
+  }
 
+  private _encodeViewportCapture(
+    raw: RawViewportCaptureOk,
+    fmt: 'jpeg' | 'png',
+    quality: number | undefined,
+    maxBytes: number,
+  ): EncodedViewportCapture {
+    const { response, hostNote, studioFastPathUnavailable, deviceScreen } = raw;
+    const q = quality === undefined ? 92 : Math.max(1, Math.min(100, Math.floor(quality)));
     const w = response.width;
     const h = response.height;
     if (w === undefined || h === undefined) {
@@ -5222,7 +7098,8 @@ export class RobloxStudioTools {
           `coordinates ((0,0) at the top-left).`
         : `Screenshot ${w}x${h}px (${fmt}${fmt === 'jpeg' ? ` q${usedQ}` : ''})${note}. ` +
           `For simulate_mouse_input, x/y are pixel coordinates in this exact image with (0,0) at the ` +
-          `top-left; it is not downscaled, so use coordinates as you read them off the image.`) + hostNote;
+          `top-left; it is not downscaled, so use coordinates as you read them off the image.`) +
+      deviceScreenNote(deviceScreen) + hostNote;
 
     return {
       success: true,
@@ -5262,6 +7139,31 @@ export class RobloxStudioTools {
     return await this._callSingle('/api/capture-markers', { action, ...(captureId ? { captureId } : {}) }, targetRole, instanceId) as ViewportMarkerResponse;
   }
 
+  // Linux only: the managed Studio process that owns the viewport, so the X11
+  // grab searches its display first. Multiplayer client instances are not
+  // managed; their group's controller runs on the same display. Cached as long
+  // as a located viewport, because the lookup snapshots processes.
+  private async _hostCaptureProcessId(instanceId: string): Promise<number | undefined> {
+    // WSL grabs through the Windows helper, which takes no process hint.
+    if (!isNativeLinuxHost()) return undefined;
+    const cached = this.hostCaptureProcessIds.get(instanceId);
+    if (cached && (cached.discovered || Date.now() - cached.cachedAt < HOST_VIEWPORT_RECT_TTL_MS)) return cached.processId;
+    const controller = this.bridge.getMultiplayerGroups()
+      .find((group) => group.instanceIds.includes(instanceId))?.controllerInstanceId;
+    let processId: number | undefined;
+    for (const candidate of [instanceId, controller]) {
+      if (candidate === undefined || processId !== undefined) continue;
+      try {
+        const record = await this.instanceManager.get(candidate);
+        if (record && record.closedAt === undefined) processId = record.nativeProcessId;
+      } catch {
+        // Without a hint every Studio display is searched; capture still works.
+      }
+    }
+    this.hostCaptureProcessIds.set(instanceId, { processId, cachedAt: Date.now() });
+    return processId;
+  }
+
   // Always restore the simulator, including failures and cached window grabs.
   private async _captureViewportFromHostWindow(
     instanceId: string,
@@ -5275,6 +7177,8 @@ export class RobloxStudioTools {
     if (!isHostCaptureSupported()) {
       return { success: false, error: hostCaptureUnsupportedReason() };
     }
+    const linuxUnavailable = linuxHostCaptureUnavailableReason();
+    if (linuxUnavailable !== undefined) return { success: false, error: linuxUnavailable };
     // Cold Swift compilation must finish before the plugin starts its bounded
     // marker transaction. Injected backends need no host helper preparation.
     if (this.hostWindowCapture === captureStudioWindow) {
@@ -5284,6 +7188,8 @@ export class RobloxStudioTools {
         return { success: false, error: `could not prepare host capture: ${error instanceof Error ? error.message : String(error)}` };
       }
     }
+    // The registry lookup (a process snapshot) overlaps the plugin round trip.
+    const processIdLookup = this._hostCaptureProcessId(instanceId);
     let prepared: ViewportMarkerResponse | undefined;
     let result: HostViewportCaptureResult;
     try {
@@ -5292,7 +7198,7 @@ export class RobloxStudioTools {
         result = { success: false, error: prepared.error ?? 'the Studio plugin could not prepare host capture (update the plugin)' };
       } else {
         if (prepared.viewportChanged) this.hostViewportRects.delete(`${instanceId}|${targetRole}`);
-        result = await this._capturePreparedViewportFromHostWindow(instanceId, targetRole, prepared);
+        result = await this._capturePreparedViewportFromHostWindow(instanceId, targetRole, prepared, await processIdLookup);
       }
     } catch (error) {
       result = { success: false, error: `host capture failed: ${error instanceof Error ? error.message : String(error)}` };
@@ -5315,10 +7221,13 @@ export class RobloxStudioTools {
   // of `targetRole`. The plugin pins magenta markers to the viewport corners
   // so the crop is exact regardless of Studio's dock layout or DPI scale; the
   // located rect is cached briefly so repeated captures cost one window grab.
+  // On Linux the markers also pick the right window when several Studio
+  // windows share a display (multiplayer server and clients).
   private async _capturePreparedViewportFromHostWindow(
     instanceId: string,
     targetRole: string,
     prepared: ViewportMarkerResponse,
+    processId?: number,
   ): Promise<HostViewportCaptureResult> {
     const titleHint = this._hostCaptureTitleHint(instanceId);
     const cacheKey = `${instanceId}|${targetRole}`;
@@ -5349,7 +7258,7 @@ export class RobloxStudioTools {
       cached.viewportWidth === viewportWidth &&
       cached.viewportHeight === viewportHeight
     ) {
-      const grab = await this.hostWindowCapture(titleHint, cached.identity);
+      const grab = await this.hostWindowCapture(titleHint, cached.identity, { processId });
       if (!grab.ok) return { success: false, error: grab.error };
       if (cached.identity !== undefined && !sameHostWindowIdentity(grab.capture.identity, cached.identity)) {
         return { success: false, error: 'the Studio window identity changed since locating the viewport; retry the capture' };
@@ -5372,25 +7281,30 @@ export class RobloxStudioTools {
     }
     if (shown.error) return { success: false, error: `could not draw viewport markers: ${shown.error}` };
     const markerSize = shown.markerSize ?? 12;
+    const markerHint: ViewportMarkerHint = {
+      viewportWidth: shown.viewportWidth ?? viewportWidth,
+      viewportHeight: shown.viewportHeight ?? viewportHeight,
+      markerSize,
+      markerLayout: shown.markerLayout === 'edges' ? 'edges' : 'corners',
+    };
 
     let markerGrab: HostCaptureResult;
     let hidden: ViewportMarkerResponse;
     try {
-      markerGrab = await this.hostWindowCapture(titleHint);
+      markerGrab = await this.hostWindowCapture(titleHint, undefined, {
+        processId,
+        accept: (capture) => !('error' in findViewportRect(capture.rgba, capture.width, capture.height, markerHint)),
+      });
     } finally {
       hidden = await this._callViewportMarkers('hide', targetRole, instanceId, prepared.captureId);
     }
     if (hidden.error) return { success: false, error: `could not hide viewport markers: ${hidden.error}` };
     if (!markerGrab.ok) return { success: false, error: markerGrab.error };
 
-    const located = findViewportRect(markerGrab.capture.rgba, markerGrab.capture.width, markerGrab.capture.height, {
-      viewportWidth: shown.viewportWidth ?? viewportWidth,
-      viewportHeight: shown.viewportHeight ?? viewportHeight,
-      markerSize,
-    });
+    const located = locateViewportInFrame(markerGrab.capture.rgba, markerGrab.capture.width, markerGrab.capture.height, markerHint, 'window');
     if ('error' in located) return { success: false, error: located.error };
 
-    const cleanGrab = await this.hostWindowCapture(titleHint, markerGrab.capture.identity);
+    const cleanGrab = await this.hostWindowCapture(titleHint, markerGrab.capture.identity, { processId });
     if (!cleanGrab.ok) return { success: false, error: cleanGrab.error };
     if (markerGrab.capture.identity !== undefined && !sameHostWindowIdentity(cleanGrab.capture.identity, markerGrab.capture.identity)) {
       return { success: false, error: 'the Studio window identity changed while locating the viewport; retry the capture' };
@@ -5408,6 +7322,12 @@ export class RobloxStudioTools {
       viewportHeight,
       cachedAt: Date.now(),
     });
+    // A Studio missing from the registry is named by the window that showed
+    // its markers, so later captures go host-first.
+    const windowProcessId = markerGrab.capture.identity?.processId;
+    if (processId === undefined && windowProcessId !== undefined) {
+      this.hostCaptureProcessIds.set(instanceId, { processId: windowProcessId, cachedAt: Date.now(), discovered: true });
+    }
     return {
       success: true,
       response: this._hostResponseFromCrop(cleanGrab.capture.rgba, cleanGrab.capture.width, cleanGrab.capture.height, located.rect, viewportWidth, viewportHeight),
@@ -5435,36 +7355,505 @@ export class RobloxStudioTools {
     };
   }
 
-  async captureScreenshot(instance_id?: string, format?: string, quality?: number) {
+  async captureScreenshot(instance_id?: string, format?: string, quality?: number, sequence: ScreenshotSequenceOptions = {}) {
+    const frames = sequence.frames ?? 1;
+    if (!Number.isInteger(frames) || frames < 1 || frames > MAX_SCREENSHOT_FRAMES) {
+      throw new Error(`frames must be an integer from 1 to ${MAX_SCREENSHOT_FRAMES}`);
+    }
+    const intervalMs = sequence.interval_ms ?? DEFAULT_SCREENSHOT_INTERVAL_MS;
+    if (!Number.isInteger(intervalMs) || intervalMs < 0 || intervalMs > MAX_SCREENSHOT_INTERVAL_MS) {
+      throw new Error(`interval_ms must be an integer from 0 to ${MAX_SCREENSHOT_INTERVAL_MS}`);
+    }
+    if ((frames - 1) * intervalMs > MAX_SCREENSHOT_SEQUENCE_MS) {
+      throw new Error(`frames x interval_ms spans ${(frames - 1) * intervalMs}ms; keep (frames - 1) * interval_ms within ${MAX_SCREENSHOT_SEQUENCE_MS}ms`);
+    }
+    const fmt: 'jpeg' | 'png' = format === 'png' ? 'png' : 'jpeg';
     const refresh = this.bridge.refreshTopologyForRouting();
     if (refresh) await refresh;
     const { instanceId, clientRole } = this._resolveRuntime(instance_id);
-    const capture = await this._captureViewportImage(instanceId, clientRole ?? 'edit', format, quality);
-    if (!capture.success) {
-      return this._textResult({ error: capture.error, studioFastPathUnavailable: capture.studioFastPathUnavailable });
+    const targetRole = clientRole ?? 'edit';
+
+    if (frames === 1 && !sequence.grid) {
+      const capture = await this._captureViewportImage(instanceId, targetRole, fmt, quality);
+      if (!capture.success) {
+        return this._textResult({ error: capture.error, studioFastPathUnavailable: capture.studioFastPathUnavailable });
+      }
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              width: capture.width,
+              height: capture.height,
+              format: capture.format,
+              mimeType: capture.mimeType,
+              ...(capture.quality === undefined ? {} : { quality: capture.quality }),
+              message: capture.message,
+              source: capture.source,
+              studioFastPathUnavailable: capture.studioFastPathUnavailable,
+            }),
+          },
+          {
+            type: 'image',
+            data: capture.data,
+            mimeType: capture.mimeType,
+          },
+        ],
+      };
     }
 
+    // A contact sheet is built from raw RGBA frames: Studio-encoded PNGs would
+    // have to be decoded again, and that decoder downsizes large images. The
+    // sheet is re-encoded in the requested format anyway.
+    const encoding = sequence.grid || fmt === 'jpeg' ? 'rgba8' : 'png';
+    const captured = await this._withViewportQueue(instanceId, () =>
+      this._captureViewportFramesNow(instanceId, targetRole, encoding, frames, intervalMs));
+    if (!captured.success) {
+      return this._textResult({ error: captured.error, studioFastPathUnavailable: captured.studioFastPathUnavailable });
+    }
+    const timeline = captured.frames.map(({ capture, atMs }, index) => ({
+      frame: index + 1,
+      atMs,
+      width: capture.response.width,
+      height: capture.response.height,
+      source: capture.response.source,
+    }));
+    const notes = [...new Set(captured.frames.map(({ capture }) => capture.hostNote).filter(Boolean))].join('');
+    const studioFastPathUnavailable = captured.frames.find(({ capture }) => capture.studioFastPathUnavailable)?.capture.studioFastPathUnavailable;
+
+    if (sequence.grid) {
+      let sheet: ContactSheet;
+      try {
+        sheet = composeContactSheet(captured.frames.map(({ capture }) => (
+          { width: capture.response.width ?? 0, height: capture.response.height ?? 0, rgba: Buffer.from(capture.response.data ?? '', 'base64') })));
+      } catch (error) {
+        return this._textResult({ error: `Could not compose the contact sheet: ${errorMessage(error)}` });
+      }
+      const encoded = this._encodeViewportCapture({
+        success: true,
+        response: { encoding: 'rgba8', source: 'contact-sheet', width: sheet.width, height: sheet.height, data: sheet.rgba.toString('base64') },
+        hostNote: '',
+      }, fmt, quality, MAX_INLINE_IMAGE_BYTES);
+      if (!encoded.success) return this._textResult({ error: encoded.error });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              frames: timeline,
+              grid: { columns: sheet.columns, rows: sheet.rows, width: sheet.width, height: sheet.height, tileWidth: sheet.tileWidth, tileHeight: sheet.tileHeight },
+              format: encoded.format,
+              mimeType: encoded.mimeType,
+              ...(encoded.quality === undefined ? {} : { quality: encoded.quality }),
+              message:
+                `Contact sheet of ${frames} frames ${intervalMs}ms apart: ${sheet.columns}x${sheet.rows} tiles of ` +
+                `${sheet.tileWidth}x${sheet.tileHeight}px, numbered left to right then top to bottom${encoded.note}. Tiles are ` +
+                'scaled, so take simulate_mouse_input coordinates from a single-frame capture, not from this sheet.' + notes,
+              studioFastPathUnavailable,
+            }),
+          },
+          { type: 'image', data: encoded.data, mimeType: encoded.mimeType },
+        ],
+      };
+    }
+
+    // Separate images share the inline budget.
+    const budget = Math.floor(MAX_INLINE_IMAGE_BYTES / frames);
+    const images: EncodedViewportImage[] = [];
+    for (const [index, { capture }] of captured.frames.entries()) {
+      // Host-capture notes are reported once for the whole sequence below.
+      const encoded = this._encodeViewportCapture({ ...capture, hostNote: '' }, fmt, quality, budget);
+      if (!encoded.success) {
+        return this._textResult({ error: `frame ${index + 1} of ${frames}: ${encoded.error} Pass grid: true to get one contact sheet instead.` });
+      }
+      images.push(encoded);
+    }
     return {
       content: [
         {
           type: 'text',
           text: JSON.stringify({
-            width: capture.width,
-            height: capture.height,
-            format: capture.format,
-            mimeType: capture.mimeType,
-            ...(capture.quality === undefined ? {} : { quality: capture.quality }),
-            message: capture.message,
-            source: capture.source,
-            studioFastPathUnavailable: capture.studioFastPathUnavailable,
+            frames: timeline,
+            format: fmt,
+            mimeType: images[0].mimeType,
+            message: `${frames} frames ${intervalMs}ms apart follow in order. Frame 1: ${images[0].message}` + notes,
+            studioFastPathUnavailable,
           }),
         },
-        {
-          type: 'image',
-          data: capture.data,
-          mimeType: capture.mimeType,
-        },
+        ...images.map((image) => ({ type: 'image' as const, data: image.data, mimeType: image.mimeType })),
       ],
     };
+  }
+
+  // capture_video records the viewport on the MCP host (see video-recorder.ts)
+  // and answers with the MP4 path plus a storyboard image the agent can read.
+  async captureVideo(request: Record<string, unknown> = {}, instance_id?: string) {
+    const action = request.action ?? 'record';
+    if (!isVideoAction(action)) {
+      throw new Error(`action must be one of ${VIDEO_ACTIONS.join(', ')}`);
+    }
+    if (action === 'storyboard') return await this._videoStoryboard(request);
+    for (const key of ['input_path', 'start_ms', 'end_ms']) {
+      if (request[key] !== undefined) throw new Error(`${key} is only used with action="storyboard"`);
+    }
+
+    if (action === 'stop') {
+      const recording = this._activeVideoRecording(instance_id);
+      const frames = clampedInteger(request.frames, 'frames', 0, VIDEO_MAX_STORYBOARD_FRAMES, recording.storyboardFrames);
+      this.videoRecordings.delete(recording.instanceId);
+      const exit = recording.exit ?? await recording.process.stop();
+      return await this._finishVideo(action, recording, exit, frames);
+    }
+
+    if (action === 'start' && request.duration_ms !== undefined) {
+      throw new Error(`duration_ms is only used with action="record"; action="start" records until action="stop" (at most ${VIDEO_START_MAX_DURATION_MS} ms)`);
+    }
+    const storyboardFrames = clampedInteger(request.frames, 'frames', 0, VIDEO_MAX_STORYBOARD_FRAMES, VIDEO_DEFAULT_STORYBOARD_FRAMES);
+    const fps = clampedInteger(request.fps, 'fps', 1, VIDEO_MAX_FPS, VIDEO_DEFAULT_FPS);
+    const durationMs = clampedInteger(request.duration_ms, 'duration_ms', VIDEO_MIN_DURATION_MS, VIDEO_MAX_DURATION_MS, VIDEO_DEFAULT_DURATION_MS);
+    // For record the encoder's own limit is only a backstop; record stops it on time.
+    const maxDurationMs = action === 'record' ? durationMs + 10_000 : VIDEO_START_MAX_DURATION_MS;
+    const outputPath = request.output_path;
+    if (outputPath !== undefined && (typeof outputPath !== 'string' || !outputPath.toLowerCase().endsWith('.mp4'))) {
+      throw new Error('output_path must be a path ending in .mp4');
+    }
+
+    const started = await this._startVideoRecording(instance_id, { fps, maxDurationMs, storyboardFrames, outputPath });
+    if (!started.ok) return this._textResult({ action, error: started.error });
+    const { recording, width, height } = started;
+
+    if (action === 'start') {
+      return this._textResult({
+        action,
+        recording: true,
+        target: recording.targetRole,
+        video: { path: recording.outputPath, fps, width, height, encoder: recording.encoder, source: recording.source },
+        max_duration_ms: maxDurationMs,
+        message:
+          'Recording the Studio viewport. Trigger the scene now (for example with execute_luau, eval_client_runtime, ' +
+          `or simulated input), then call capture_video action="stop". It stops itself after ${maxDurationMs} ms.`,
+      });
+    }
+
+    const remaining = Math.max(0, recording.startedAt + durationMs - Date.now());
+    await settledWithin(recording.process.done, remaining);
+    if (this.videoRecordings.get(recording.instanceId) === recording) this.videoRecordings.delete(recording.instanceId);
+    const exit = recording.exit ?? await recording.process.stop();
+    return await this._finishVideo(action, recording, exit, storyboardFrames);
+  }
+
+  private _activeVideoRecording(instance_id?: string): ActiveVideoRecording {
+    if (instance_id !== undefined) {
+      const key = this.bridge.resolveConnectedInstanceId(instance_id) ?? instance_id;
+      const recording = this.videoRecordings.get(key) ?? this.videoRecordings.get(instance_id);
+      if (!recording) {
+        throw new Error(`No capture_video recording is active for instance_id "${instance_id}". Start one with action="start".`);
+      }
+      return recording;
+    }
+    const recordings = [...this.videoRecordings.values()];
+    if (recordings.length === 1) return recordings[0];
+    if (recordings.length === 0) throw new Error('No capture_video recording is active. Start one with action="start".');
+    throw new Error(`Several capture_video recordings are active (${recordings.map((r) => r.instanceId).join(', ')}); pass instance_id.`);
+  }
+
+  private async _startVideoRecording(
+    instance_id: string | undefined,
+    options: { fps: number; maxDurationMs: number; storyboardFrames: number; outputPath?: string },
+  ): Promise<{ ok: true; recording: ActiveVideoRecording; width: number; height: number } | { ok: false; error: string }> {
+    const unsupported = videoRecordingUnsupportedReason();
+    if (unsupported) return { ok: false, error: unsupported };
+    if (isHostCaptureDisabled()) {
+      return { ok: false, error: 'video recording reads the Studio window, and host window capture is disabled by ROBLOX_STUDIO_HOST_CAPTURE' };
+    }
+    const refresh = this.bridge.refreshTopologyForRouting();
+    if (refresh) await refresh;
+    const { instanceId, clientRole } = this._resolveRuntime(instance_id);
+    const targetRole = clientRole ?? 'edit';
+    const existing = this.videoRecordings.get(instanceId);
+    if (this.videoStarting.has(instanceId) || (existing && existing.exit === undefined)) {
+      return {
+        ok: false,
+        error: `A capture_video recording is already running for this Studio${existing ? ` (${existing.outputPath})` : ''}. Call action="stop" first.`,
+      };
+    }
+    this.videoStarting.add(instanceId);
+    try {
+      const probe = await this.videoRecorder.probe();
+      if (!probe.ok) return { ok: false, error: probe.error };
+      const outputPath = path.resolve(options.outputPath ?? defaultVideoPath());
+      await fs.promises.mkdir(path.dirname(outputPath), { recursive: true });
+      if (options.outputPath === undefined) await pruneDefaultVideos(path.dirname(outputPath));
+
+      const located = await this._withViewportQueue(
+        instanceId, () => this._locateVideoViewport(instanceId, targetRole, probe.ffmpegPath, probe.sources),
+      );
+      if (!located.success) return { ok: false, error: `Could not locate the Studio viewport: ${located.error}` };
+
+      const encoderProcess = this.videoRecorder.start({
+        ffmpegPath: probe.ffmpegPath,
+        encoder: probe.encoder,
+        source: located.source,
+        windowId: located.windowId,
+        x11Session: located.x11Session,
+        crop: located.rect,
+        frameWidth: located.frameWidth,
+        frameHeight: located.frameHeight,
+        fps: options.fps,
+        maxDurationMs: options.maxDurationMs,
+        outputPath,
+      });
+      const recording: ActiveVideoRecording = {
+        instanceId,
+        targetRole,
+        outputPath,
+        ffmpegPath: probe.ffmpegPath,
+        encoder: probe.encoder,
+        source: located.source,
+        fps: options.fps,
+        maxDurationMs: options.maxDurationMs,
+        storyboardFrames: options.storyboardFrames,
+        startedAt: Date.now(),
+        process: encoderProcess,
+      };
+      void encoderProcess.done.then((exit) => { recording.exit = exit; });
+      this.videoRecordings.set(instanceId, recording);
+      // A rejected window handle or encoder fails within moments; report it now
+      // rather than after the agent has played the whole scene.
+      const early = await settledWithin(encoderProcess.done, this.videoStartGraceMs);
+      if (early !== undefined) {
+        if (this.videoRecordings.get(instanceId) === recording) this.videoRecordings.delete(instanceId);
+        return {
+          ok: false,
+          error: early.ok ? 'ffmpeg stopped right after starting; nothing was recorded' : `Could not record the Studio window: ${early.error}`,
+        };
+      }
+      return { ok: true, recording, width: located.rect.width - (located.rect.width % 2), height: located.rect.height - (located.rect.height % 2) };
+    } finally {
+      this.videoStarting.delete(instanceId);
+    }
+  }
+
+  // Finds the Studio window and the viewport rect inside the frames the
+  // recorder will see. The markers are drawn and grabbed through the same
+  // capture source as the recording, so no DPI conversion is involved.
+  private async _locateVideoViewport(
+    instanceId: string,
+    targetRole: string,
+    ffmpegPath: string,
+    sources: CaptureSource[],
+  ): Promise<VideoViewportLocation> {
+    // Windows and WSL identify the window up front (their helper rejects
+    // ambiguous matches). On native Linux several Studio windows can share a
+    // display (a multiplayer test), so the window is chosen once the markers
+    // are shown, by which one shows them; no markers are drawn without a
+    // Studio on an X display.
+    let identity: HostWindowIdentity | undefined;
+    if (isNativeLinuxHost()) {
+      const unavailable = linuxHostCaptureUnavailableReason();
+      if (unavailable !== undefined) return { success: false, error: unavailable };
+    } else {
+      const window = await this.hostWindowCapture(this._hostCaptureTitleHint(instanceId));
+      if (!window.ok) return { success: false, error: window.error };
+      identity = window.capture.identity;
+      if (identity === undefined) return { success: false, error: 'the host window capture did not identify the Studio window' };
+    }
+
+    let prepared: ViewportMarkerResponse | undefined;
+    let result: VideoViewportLocation;
+    try {
+      prepared = await this._callViewportMarkers('prepare', targetRole, instanceId);
+      if (prepared.error || !prepared.captureId) {
+        result = { success: false, error: prepared.error ?? 'the Studio plugin could not prepare viewport markers (update the plugin)' };
+      } else if (prepared.viewportChanged) {
+        // prepare fitted a scaled simulated device to the window; finish restores
+        // the old scaling, which would move the viewport out from under the crop.
+        result = {
+          success: false,
+          error:
+            'device emulation is not using Fit to Window scaling, so the viewport would move once markers are removed. ' +
+            'Call set_device_simulator with scalingMode="FitToWindow" (or stopSimulation=true), then record again.',
+        };
+      } else {
+        result = await this._locateVideoViewportWithMarkers(instanceId, targetRole, prepared.captureId, ffmpegPath, identity, sources);
+      }
+    } catch (error) {
+      result = { success: false, error: errorMessage(error) };
+    } finally {
+      if (prepared?.captureId) {
+        try {
+          const restored = await this._callViewportMarkers('finish', targetRole, instanceId, prepared.captureId);
+          if (restored.error) result = { success: false, error: `could not restore the Studio viewport: ${restored.error}` };
+          else if (restored.stale || !restored.success) result = { success: false, error: 'the viewport marker transaction expired; retry' };
+        } catch (error) {
+          result = { success: false, error: `could not restore the Studio viewport: ${errorMessage(error)}` };
+        }
+      }
+    }
+    return result;
+  }
+
+  private async _locateVideoViewportWithMarkers(
+    instanceId: string,
+    targetRole: string,
+    captureId: string,
+    ffmpegPath: string,
+    preidentified: HostWindowIdentity | undefined,
+    sources: CaptureSource[],
+  ): Promise<VideoViewportLocation> {
+    const shown = await this._callViewportMarkers('show', targetRole, instanceId, captureId);
+    if (shown.error || !shown.viewportWidth || !shown.viewportHeight) {
+      return { success: false, error: `could not draw viewport markers: ${shown.error ?? 'no viewport size reported'}` };
+    }
+    // Each source that can read the window is tried until its frame shows the
+    // markers: the marker frame and the recording must come from the same
+    // capture path, and one path can miss markers another sees.
+    const markerHint: ViewportMarkerHint = {
+      viewportWidth: shown.viewportWidth,
+      viewportHeight: shown.viewportHeight,
+      markerSize: shown.markerSize ?? 12,
+      markerLayout: shown.markerLayout === 'edges' ? 'edges' : 'corners',
+    };
+    let identity = preidentified;
+    let found: { source: CaptureSource; rect: ViewportRect; frameWidth: number; frameHeight: number } | undefined;
+    // Grab errors stay strings; unread frames are saved once the markers are gone.
+    const failures: Array<string | { source: CaptureSource; frame: { width: number; height: number; rgba: Buffer }; error: string }> = [];
+    let hidden: ViewportMarkerResponse;
+    try {
+      if (identity === undefined) {
+        // Native Linux: the Studio window that shows the markers, as for screenshots.
+        const window = await this.hostWindowCapture(this._hostCaptureTitleHint(instanceId), undefined, {
+          processId: await this._hostCaptureProcessId(instanceId),
+          accept: (capture) => !('error' in findViewportRect(capture.rgba, capture.width, capture.height, markerHint)),
+        });
+        if (!window.ok) failures.push(window.error);
+        else if (window.capture.identity === undefined) failures.push('the host window capture did not identify the Studio window');
+        else identity = window.capture.identity;
+      }
+      if (identity !== undefined) {
+        for (const candidate of sources) {
+          let frame: { width: number; height: number; rgba: Buffer };
+          try {
+            frame = await this.videoRecorder.grabWindowFrame(ffmpegPath, identity.windowId, candidate, identity.x11Session);
+          } catch (error) {
+            failures.push(errorMessage(error));
+            continue;
+          }
+          const located = findViewportRect(frame.rgba, frame.width, frame.height, markerHint);
+          if ('rect' in located) {
+            found = { source: candidate, rect: located.rect, frameWidth: frame.width, frameHeight: frame.height };
+            break;
+          }
+          failures.push({ source: candidate, frame, error: located.error });
+        }
+      }
+    } finally {
+      hidden = await this._callViewportMarkers('hide', targetRole, instanceId, captureId);
+    }
+    if (hidden.error) return { success: false, error: `could not hide viewport markers: ${hidden.error}` };
+    if (identity && found) return { success: true, windowId: identity.windowId, x11Session: identity.x11Session, ...found };
+    if (failures.every((failure) => typeof failure === 'string')) {
+      return { success: false, error: failures.join('; ') || 'no capture source is available' };
+    }
+    const reasons = failures.map((failure) => {
+      if (typeof failure === 'string') return failure;
+      const saved = saveViewportMarkerFrame(failure.frame.rgba, failure.frame.width, failure.frame.height, failure.source);
+      return `${failure.source} frame: ${failure.error}${saved ? `; marker frame saved to ${saved}` : ''}`;
+    }).join('; ');
+    return {
+      success: false,
+      error:
+        `${reasons}. capture_screenshot reads the window another way and may still work. Keep the Studio viewport visible and ` +
+        'uncovered; with a simulated device, try a larger Studio window, another device, or set_device_simulator stopSimulation=true, then record again.',
+    };
+  }
+
+  private async _finishVideo(action: VideoAction, recording: ActiveVideoRecording, exit: VideoRecordingExit, frames: number) {
+    const video: Record<string, unknown> = {
+      path: recording.outputPath, fps: recording.fps, encoder: recording.encoder, source: recording.source,
+    };
+    const body: Record<string, unknown> = { action, target: recording.targetRole, video };
+    if (!exit.ok) return this._textResult({ ...body, error: `The recording failed: ${exit.error}` });
+    let info: MediaInfo;
+    try {
+      info = await this.videoRecorder.mediaInfo(recording.ffmpegPath, recording.outputPath);
+    } catch (error) {
+      return this._textResult({ ...body, error: errorMessage(error) });
+    }
+    const stats = await fs.promises.stat(recording.outputPath).catch(() => undefined);
+    Object.assign(video, {
+      duration_ms: Math.round(info.durationSeconds * 1000),
+      width: info.width,
+      height: info.height,
+      ...(stats ? { bytes: stats.size } : {}),
+    });
+    if (action === 'stop' && exit.reason === 'duration_limit') {
+      body.stopped_by = 'max_duration';
+      body.message = `The recording reached its ${recording.maxDurationMs} ms limit and stopped itself before action="stop".`;
+    }
+    return await this._videoResultWithStoryboard(body, recording.ffmpegPath, recording.outputPath, info, 0, info.durationSeconds, frames);
+  }
+
+  private async _videoStoryboard(request: Record<string, unknown>) {
+    const inputPath = request.input_path;
+    if (typeof inputPath !== 'string' || inputPath === '') {
+      throw new Error('input_path is required for action="storyboard": a video.path from an earlier capture_video result');
+    }
+    const frames = clampedInteger(request.frames, 'frames', 1, VIDEO_MAX_STORYBOARD_FRAMES, VIDEO_DEFAULT_STORYBOARD_FRAMES);
+    const resolved = path.resolve(inputPath);
+    const ffmpegPath = ffmpegCommand();
+    const info = await this.videoRecorder.mediaInfo(ffmpegPath, resolved);
+    const durationMs = Math.round(info.durationSeconds * 1000);
+    const startMs = clampedInteger(request.start_ms, 'start_ms', 0, durationMs, 0);
+    const endMs = clampedInteger(request.end_ms, 'end_ms', 0, durationMs, durationMs);
+    if (endMs <= startMs) {
+      throw new Error(`end_ms must be after start_ms within the ${durationMs} ms video`);
+    }
+    const body: Record<string, unknown> = {
+      action: 'storyboard',
+      video: { path: resolved, duration_ms: durationMs, width: info.width, height: info.height },
+      window_ms: { start: startMs, end: endMs },
+    };
+    return await this._videoResultWithStoryboard(body, ffmpegPath, resolved, info, startMs / 1000, endMs / 1000, frames);
+  }
+
+  private async _videoResultWithStoryboard(
+    body: Record<string, unknown>,
+    ffmpegPath: string,
+    inputPath: string,
+    info: MediaInfo,
+    startSeconds: number,
+    endSeconds: number,
+    frames: number,
+  ) {
+    if (frames <= 0) return this._textResult(body);
+    try {
+      const sheet = await this.videoRecorder.storyboard({
+        ffmpegPath, inputPath, info, startSeconds, endSeconds, frames, maxWidth: VIDEO_STORYBOARD_MAX_WIDTH,
+      });
+      if (sheet.jpeg.length > MAX_INLINE_IMAGE_BYTES) throw new Error(`the storyboard is ${sheet.jpeg.length} bytes, over the inline image limit`);
+      body.storyboard = {
+        frames: sheet.timesSeconds.length,
+        columns: sheet.columns,
+        rows: sheet.rows,
+        width: sheet.width,
+        height: sheet.height,
+        times_ms: sheet.timesSeconds.map((t) => Math.round(t * 1000)),
+      };
+      const guide =
+        `The image is a ${sheet.columns}x${sheet.rows} storyboard read left to right, top to bottom; storyboard.times_ms ` +
+        'gives each frame\'s time in the video. To inspect a span closely, call capture_video action="storyboard" ' +
+        'with input_path, start_ms, and end_ms instead of recording again.';
+      body.message = typeof body.message === 'string' ? `${body.message} ${guide}` : guide;
+      return {
+        content: [
+          { type: 'text', text: JSON.stringify(body) },
+          { type: 'image', data: sheet.jpeg.toString('base64'), mimeType: 'image/jpeg' },
+        ],
+      };
+    } catch (error) {
+      body.storyboard_error = errorMessage(error);
+      return this._textResult(body);
+    }
   }
 }
