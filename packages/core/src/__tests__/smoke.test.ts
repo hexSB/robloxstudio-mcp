@@ -475,7 +475,7 @@ describe('Smoke', () => {
       connectionTimeoutMs: 120000,
       studioExecutable: undefined,
       processEnvironment: undefined,
-    });
+    }, undefined);
   });
 
   test('manage_instance baseplate launch does not parse non-dependent launch inputs', async () => {
@@ -522,7 +522,7 @@ describe('Smoke', () => {
       studioExecutable: undefined,
       processEnvironment: undefined,
       studioWorkingDirectory: undefined,
-    });
+    }, undefined);
   });
 
   test('manage_instance threads exact executable, process environment, and working directory into launch', async () => {
@@ -569,7 +569,7 @@ describe('Smoke', () => {
         },
         remove: ['STUDIO_LAUNCH_LOADED_BUILD_VERSION'],
       },
-    }));
+    }), undefined);
 
     await expect(tools.manageInstance({
       action: 'launch',
