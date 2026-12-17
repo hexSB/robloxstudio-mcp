@@ -56,6 +56,8 @@ import {
   createFfmpegVideoBackend,
   defaultVideoPath,
   ffmpegCommand,
+  audioDevice,
+  audioDelayMs,
   pruneDefaultVideos,
   videoRecordingUnsupportedReason,
 } from '../video-recorder.js';
@@ -201,6 +203,7 @@ type ActiveVideoRecording = {
   ffmpegPath: string;
   encoder: string;
   source: CaptureSource;
+  audio?: string;
   fps: number;
   maxDurationMs: number;
   storyboardFrames: number;
@@ -7602,6 +7605,8 @@ export class RobloxStudioTools {
         fps: options.fps,
         maxDurationMs: options.maxDurationMs,
         outputPath,
+        audioDevice: audioDevice(located.source),
+        audioDelayMs: audioDelayMs(),
       });
       const recording: ActiveVideoRecording = {
         instanceId,
@@ -7610,6 +7615,7 @@ export class RobloxStudioTools {
         ffmpegPath: probe.ffmpegPath,
         encoder: probe.encoder,
         source: located.source,
+        audio: audioDevice(located.source),
         fps: options.fps,
         maxDurationMs: options.maxDurationMs,
         storyboardFrames: options.storyboardFrames,
@@ -7771,6 +7777,7 @@ export class RobloxStudioTools {
   private async _finishVideo(action: VideoAction, recording: ActiveVideoRecording, exit: VideoRecordingExit, frames: number) {
     const video: Record<string, unknown> = {
       path: recording.outputPath, fps: recording.fps, encoder: recording.encoder, source: recording.source,
+      ...(recording.audio ? { audio: recording.audio } : {}),
     };
     const body: Record<string, unknown> = { action, target: recording.targetRole, video };
     if (!exit.ok) return this._textResult({ ...body, error: `The recording failed: ${exit.error}` });

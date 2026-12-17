@@ -62,6 +62,11 @@ export type StartVideoOptions = {
   fps: number;
   maxDurationMs: number;
   outputPath: string;
+  // Windows only: a DirectShow capture device mixed in as the audio track, e.g.
+  // a loopback input such as "Stereo Mix" that hears what Studio plays.
+  audioDevice?: string;
+  // How late the audio path (Studio, the loopback device, DirectShow) delivers sound; the track is moved earlier by it.
+  audioDelayMs?: number;
 };
 
 export type VideoRecordingExit =
@@ -336,12 +341,38 @@ function sourceGraph(
   return ['-filter_complex', `${options.join(':')},hwdownload,format=bgra${convert}[v]`];
 }
 
+// The DirectShow input named by ROBLOX_STUDIO_AUDIO_DEVICE; Windows sources only.
+export function audioDevice(source: CaptureSource, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const device = env.ROBLOX_STUDIO_AUDIO_DEVICE?.trim();
+  return device && source !== 'x11grab' ? device : undefined;
+}
+
+// ROBLOX_STUDIO_AUDIO_DELAY_MS: the audio path's measured latency on this host (0 when unset or invalid).
+export function audioDelayMs(env: NodeJS.ProcessEnv = process.env): number {
+  const delay = Number(env.ROBLOX_STUDIO_AUDIO_DELAY_MS);
+  return Number.isFinite(delay) && delay > 0 ? delay : 0;
+}
+
 export function recordingArgs(options: StartVideoOptions): string[] {
   const crop = gfxcaptureCrop(options.crop, options.frameWidth, options.frameHeight);
+  // gdigrab reads the window as input 0; gfxcapture is a filter source with no input.
+  const audioInput = options.source === 'gfxcapture' ? 0 : 1;
+  const audio = options.audioDevice
+    ? {
+      // A small buffer keeps the sound within ~50 ms of the picture (DirectShow defaults to 500 ms).
+      input: [
+        ...(options.audioDelayMs ? ['-itsoffset', (-options.audioDelayMs / 1000).toFixed(3)] : []),
+        '-f', 'dshow', '-audio_buffer_size', '50', '-i', `audio=${options.audioDevice}`,
+      ],
+      output: ['-map', `${audioInput}:a`, '-c:a', 'aac', '-b:a', '160k'],
+    }
+    : { input: [], output: [] };
   return [
     '-hide_banner', '-nostats', '-loglevel', 'error', '-y',
     ...sourceGraph(options.source, options.windowId, options.fps, 'bgra', crop, options.x11Session),
+    ...audio.input,
     '-map', '[v]',
+    ...audio.output,
     '-t', (options.maxDurationMs / 1000).toFixed(3),
     // WGC delivers a frame only when the window changes; constant frame rate
     // repeats the last one so playback timing matches wall time.
