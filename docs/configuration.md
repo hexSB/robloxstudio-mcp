@@ -332,6 +332,10 @@ window on the MCP host instead:
   `ROBLOX_STUDIO_AUDIO_DELAY_MS` moves the track earlier by the audio path's
   latency: record a full-screen flash with a sound started on the same frame
   and set it to the measured gap (about 540 ms through VB-Audio Virtual Cable).
+  VB-Audio Virtual Cable can also arrive far too loud (about +28 dB, clipped)
+  and ignores the Windows volume sliders of both its sides; turn Studio itself
+  down instead (`MasterVolumeStudio` and `MasterVolume` in
+  `GlobalBasicSettings_13_Studio.xml`, 0.35 gave about -20 LUFS).
 
 `capture_video` reads the Studio window, so `ROBLOX_STUDIO_HOST_CAPTURE=0` also
 disables it. The live regression `tests/capture-video.mjs` runs through
