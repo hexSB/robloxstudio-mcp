@@ -320,6 +320,18 @@ window on the MCP host instead:
 - Each result returns one JPEG storyboard of evenly spaced frames. Agents can
   inspect motion without a video decoder. `action=storyboard` re-samples a span
   of a saved video and needs only `ffmpeg`, on any platform.
+- Recordings are silent unless `ROBLOX_STUDIO_AUDIO_DEVICE` names a DirectShow
+  audio input (Windows and WSL only), which is then mixed in as an AAC track
+  and reported as `video.audio`. It must be a device that hears what Studio
+  plays: a loopback such as a virtual audio cable set as the default playback
+  device (record its output side), or a working "Stereo Mix". Check it with
+  `ffmpeg -list_devices true -f dshow -i dummy` and a test recording, because
+  "Stereo Mix" on some Realtek drivers stays silent for the digital output.
+  Turn off Studio's "Only Play Audio from Window in Focus" setting
+  (`GlobalSettings_13.xml`), or a background Studio records silence.
+  `ROBLOX_STUDIO_AUDIO_DELAY_MS` moves the track earlier by the audio path's
+  latency: record a full-screen flash with a sound started on the same frame
+  and set it to the measured gap (about 540 ms through VB-Audio Virtual Cable).
 
 `capture_video` reads the Studio window, so `ROBLOX_STUDIO_HOST_CAPTURE=0` also
 disables it. The live regression `tests/capture-video.mjs` runs through
@@ -405,6 +417,8 @@ capture works (see [Host window capture](#host-window-capture)).
 | `ROBLOX_STUDIO_HOST_CAPTURE` | Unset | Set to `0`, `false`, or `off` to disable the host window capture fallback for `capture_screenshot` and `capture_video`. |
 | `ROBLOX_STUDIO_TEST_WINDOW_CLEANUP` | Unset | Set to `0`, `false`, or `off` to stop `multiplayer_playtest` and `manage_instance` `close` from finding and closing multiplayer test windows by process. See [Multiplayer test windows](#multiplayer-test-windows). |
 | `ROBLOX_STUDIO_FFMPEG` | `ffmpeg` on `PATH` | FFmpeg executable used by `capture_video` (8.0+ on Windows, 5.1+ with `x11grab` on native Linux). See [Video recording](#video-recording). |
+| `ROBLOX_STUDIO_AUDIO_DEVICE` | Unset (silent video) | DirectShow audio input `capture_video` records with the picture on Windows, e.g. `CABLE Output (VB-Audio Virtual Cable)`. See [Video recording](#video-recording). |
+| `ROBLOX_STUDIO_AUDIO_DELAY_MS` | `0` | Latency of that audio path in milliseconds; the audio track is moved earlier by it. |
 | `ROBLOX_OPEN_CLOUD_API_KEY` | None | Roblox Open Cloud key used by features such as audio preview, place version access, monetization, and experience settings. Required permissions depend on the tool. |
 | `MCP_PLUGINS_DIR` | Platform Studio Plugins folder | Override the destination used by plugin installation. |
 | `ROBLOX_STUDIO_EXE` | Auto-discovered on Windows, WSL, and macOS | Studio executable to launch. Required on native Linux with a Wine launcher, where it must be an existing `RobloxStudioBeta.exe` in the Wine prefix. |

@@ -18,6 +18,8 @@ import {
   parseMediaInfo,
   pruneDefaultVideos,
   recordingArgs,
+  audioDevice,
+  audioDelayMs,
   stderrSummary,
   videoRecordingUnsupportedReason,
   storyboardArgs,
@@ -120,6 +122,32 @@ describe('video recorder helpers', () => {
     expect(args.slice(args.indexOf('-fps_mode'), args.indexOf('-fps_mode') + 4)).toEqual(['-fps_mode', 'cfr', '-r', '30']);
     expect(args).toContain('libx264');
     expect(args[args.length - 1]).toBe('out.mp4');
+  });
+
+  test('mixes in the configured DirectShow audio device, mapped after the video input', () => {
+    const base = {
+      ffmpegPath: 'ffmpeg', encoder: 'libx264' as const, windowId: 77,
+      crop: { x: 0, y: 0, width: 400, height: 200 }, frameWidth: 400, frameHeight: 200,
+      fps: 30, maxDurationMs: 5000, outputPath: 'out.mp4', audioDevice: 'Stereo Mix (Realtek(R) Audio)',
+    };
+    const wgc = recordingArgs({ ...base, source: 'gfxcapture' });
+    expect(wgc.slice(wgc.indexOf('dshow') - 1, wgc.indexOf('dshow') + 5)).toEqual(
+      ['-f', 'dshow', '-audio_buffer_size', '50', '-i', 'audio=Stereo Mix (Realtek(R) Audio)'],
+    );
+    expect(wgc.slice(wgc.lastIndexOf('-map'), wgc.lastIndexOf('-map') + 4)).toEqual(['-map', '0:a', '-c:a', 'aac']);
+    const gdi = recordingArgs({ ...base, source: 'gdigrab' });
+    expect(gdi.slice(gdi.lastIndexOf('-map'), gdi.lastIndexOf('-map') + 2)).toEqual(['-map', '1:a']);
+    expect(recordingArgs({ ...base, audioDevice: undefined, source: 'gdigrab' })).not.toContain('dshow');
+    const env = { ROBLOX_STUDIO_AUDIO_DEVICE: ' Stereo Mix ' };
+    expect(audioDevice('gfxcapture', env)).toBe('Stereo Mix');
+    expect(audioDevice('x11grab', env)).toBeUndefined();
+    expect(audioDevice('gdigrab', {})).toBeUndefined();
+    const delayed = recordingArgs({ ...base, source: 'gfxcapture', audioDelayMs: 540 });
+    expect(delayed.slice(delayed.indexOf('-itsoffset'), delayed.indexOf('-itsoffset') + 4)).toEqual(['-itsoffset', '-0.540', '-f', 'dshow']);
+    expect(wgc).not.toContain('-itsoffset');
+    expect(audioDelayMs({ ROBLOX_STUDIO_AUDIO_DELAY_MS: '540' })).toBe(540);
+    expect(audioDelayMs({ ROBLOX_STUDIO_AUDIO_DELAY_MS: 'x' })).toBe(0);
+    expect(audioDelayMs({})).toBe(0);
   });
 
   test('gdigrab reads the window through GDI and crops with a filter', () => {
